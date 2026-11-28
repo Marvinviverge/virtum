@@ -35,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 2026-11-28 | **Ubuntu 22.04** validated: VMs start on QEMU older than 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 2026-11-26 | **Fedora and Arch Linux** validated; ports fixed on systems without `which`; shared folders on Arch. |
 | [**1.4.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.0) · 2026-11-24 | **Virtum in English or French**, help included, following the system language; `virtum config set language en` to choose. |
 | [**1.3.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.3.0) · 2026-11-23 | **Debian 13 and Ubuntu 26.04** by default; installation fixed on Debian 12; images pinned to dated versions. |
@@ -53,7 +54,7 @@ Full history: [CHANGELOG.md](./CHANGELOG.md) (in French).
 
 ## Installation
 
-Requirements: Linux x86_64 with KVM (virtualization enabled in the BIOS/UEFI), glibc 2.34 or newer. Tested end to end on Ubuntu 24.04, Debian 13, Debian 12, Fedora 45 and Arch Linux (Fedora and Arch: Virtum 1.4.1 or newer); Ubuntu 22.04 is not validated yet.
+Requirements: Linux x86_64 with KVM (virtualization enabled in the BIOS/UEFI), glibc 2.34 or newer. Tested end to end on Ubuntu 24.04, Ubuntu 22.04, Debian 13, Debian 12, Fedora 45 and Arch Linux (Fedora and Arch: Virtum 1.4.1 or newer; Ubuntu 22.04: 1.4.2 or newer).
 
 KVM is required: a Linux workstation or a dedicated server works, but a regular VPS usually does not expose KVM. Check that `/dev/kvm` exists.
 

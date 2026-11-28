@@ -2,7 +2,16 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
-## [Non publié]
+## [1.4.2] - 2026-11-28
+
+### Corrections
+
+- **Ubuntu 22.04 et QEMU antérieur à 7.2** : aucune VM ne démarrait (« does not support machine type 'pc-q35-7.2' »). Les nouvelles VM demandent `q35`, que libvirt remplace par la version la plus récente que connaît le QEMU installé. Une VM existante garde son type de machine, même après `virtum apply`.
+
+### Plateformes
+
+- **Ubuntu 22.04** (paquet `.deb`) : validé avec Virtum 1.4.2, dans une VM (6 vCPU, 8 Go, virtualisation imbriquée) sur un hôte Ubuntu 24.04. Noyau 5.15, libvirt 8.0.0, QEMU 6.2, socat 1.7.4 (repli `TCP-LISTEN`). `virtum doctor` (15/15), VM seule, lab d'exemple avec ports et provision, instantané de lab, `make smoke-lab`. Dossiers partagés indisponibles, comme sur Debian 12 : pas de paquet `virtiofsd` (Virtum les refuse avec un message clair). Le réseau `default` d'Ubuntu choisit seul un sous-réseau libre. Avec Virtum 1.4.1, aucune VM ne démarre sur ce système (type de machine).
+- Ubuntu 24.04 revérifié avec la 1.4.2 (`make smoke-lab`) ; les VM existantes gardent leur type de machine.
 
 ### Documentation
 

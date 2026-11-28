@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 28/11/2026 | **Ubuntu 22.04** validé : les VM démarrent avec un QEMU antérieur à 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 26/11/2026 | **Fedora et Arch Linux** validés ; ports corrigés sur les systèmes sans `which` ; dossiers partagés sur Arch. |
 | [**1.4.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.0) · 24/11/2026 | **Virtum en français ou en anglais**, aide comprise, selon la langue du système ; `virtum config set language en` pour choisir. |
 | [**1.3.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.3.0) · 23/11/2026 | **Debian 13 et Ubuntu 26.04** par défaut ; installation corrigée sur Debian 12 ; images épinglées sur des versions datées. |
@@ -53,7 +54,7 @@ Historique complet : [CHANGELOG.md](./CHANGELOG.md).
 
 ## Installation
 
-Prérequis : Linux x86_64 avec KVM (virtualisation activée dans le BIOS/UEFI), glibc 2.34 ou plus récente. Testé de bout en bout sur Ubuntu 24.04, Debian 13, Debian 12, Fedora 45 et Arch Linux (Fedora et Arch : Virtum 1.4.1 ou plus récent) ; Ubuntu 22.04 n'est pas encore validé.
+Prérequis : Linux x86_64 avec KVM (virtualisation activée dans le BIOS/UEFI), glibc 2.34 ou plus récente. Testé de bout en bout sur Ubuntu 24.04, Ubuntu 22.04, Debian 13, Debian 12, Fedora 45 et Arch Linux (Fedora et Arch : Virtum 1.4.1 ou plus récent ; Ubuntu 22.04 : 1.4.2 ou plus récent).
 
 KVM est indispensable : un poste Linux ou un serveur dédié conviennent, mais un VPS classique n'expose généralement pas KVM. Vérifiez que `/dev/kvm` existe.
 

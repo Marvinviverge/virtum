@@ -37,7 +37,11 @@ fn run_virsh(args: &[&str]) -> Result<std::process::Output> {
     run_command("virsh", &virsh_args(args))
 }
 
-const QEMU_MACHINE: &str = "pc-q35-7.2";
+/// Type de machine des nouvelles VM. `q35` est un alias : libvirt le remplace, à la
+/// définition du domaine, par la version la plus récente que connaît le QEMU installé
+/// (`pc-q35-6.2` sur Ubuntu 22.04, `pc-q35-10.0` sur Debian 13…). Une version figée
+/// (`pc-q35-7.2` jusqu'en 1.4.1) échoue sur un QEMU plus ancien qu'elle.
+const QEMU_MACHINE: &str = "q35";
 
 /// Connexion réseau d'une NIC invitée.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,11 @@ fn render_interface_xml(nic: &VmNic, mac: Option<&str>) -> String {
 /// Carte graphique `<video>` sans affichage : sans elle, le GRUB des images Debian 13 fait
 /// redémarrer la VM en boucle avant de charger le noyau (libvirt n'en ajoute pas d'office).
 pub fn generate_domain_xml(spec: &DomainSpec<'_>) -> Result<String> {
+    generate_domain_xml_for_machine(spec, QEMU_MACHINE)
+}
+
+/// Comme [`generate_domain_xml`], avec un type de machine donné.
+fn generate_domain_xml_for_machine(spec: &DomainSpec<'_>, machine: &str) -> Result<String> {
     if spec.nics.is_empty() {
         bail!(tr!(
             fr: "DomainSpec nécessite au moins une interface réseau.",
@@ -227,12 +236,24 @@ pub fn generate_domain_xml(spec: &DomainSpec<'_>) -> Result<String> {
         seclabel = seclabel,
         owner = crate::ownership::metadata_xml("  "),
         memory_backing = memory_backing,
-        machine = QEMU_MACHINE,
+        machine = xml_escape(machine),
         disk = xml_escape(&disk),
         iso = xml_escape(&iso),
         interfaces = interfaces,
         filesystems = fs_block,
     ))
+}
+
+/// Type de machine (`machine='…'`) d'un XML de domaine, s'il est bien formé.
+fn machine_from_xml(xml: &str) -> Option<String> {
+    let start = xml.find("machine='")? + "machine='".len();
+    let value = &xml[start..start + xml[start..].find('\'')?];
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_');
+    valid.then(|| value.to_string())
 }
 
 /// Lit les entrées virtiofs depuis un XML de domaine.
@@ -460,8 +481,14 @@ fn xml_attribute_value(line: &str, attr: &str) -> Option<String> {
 }
 
 pub fn write_domain_xml(instance_dir: &Path, spec: &DomainSpec<'_>) -> Result<PathBuf> {
-    let xml = generate_domain_xml(spec)?;
     let xml_path = instance_dir.join("config.xml");
+    // Une VM existante garde son type de machine (`virtum apply` réécrit ce fichier) :
+    // son matériel virtuel ne change pas d'une version de Virtum à l'autre.
+    let machine = std::fs::read_to_string(&xml_path)
+        .ok()
+        .and_then(|xml| machine_from_xml(&xml))
+        .unwrap_or_else(|| QEMU_MACHINE.to_string());
+    let xml = generate_domain_xml_for_machine(spec, &machine)?;
     // Atomique et sans suivre de lien : un config.xml remplacé par un lien symbolique ne
     // peut pas rediriger l'écriture vers un autre fichier de l'utilisateur.
     crate::fsutil::write_atomic(&xml_path, xml.as_bytes(), 0o644)?;
@@ -1172,6 +1199,58 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn machine_from_xml_reads_a_well_formed_type() {
+        assert_eq!(
+            machine_from_xml("<type arch='x86_64' machine='pc-q35-7.2'>hvm</type>"),
+            Some("pc-q35-7.2".to_string())
+        );
+        assert_eq!(
+            machine_from_xml("<type machine='q35'>hvm</type>"),
+            Some("q35".to_string())
+        );
+        assert_eq!(machine_from_xml("<type arch='x86_64'>hvm</type>"), None);
+        assert_eq!(machine_from_xml("<type machine='a b&lt;'>"), None);
+        assert_eq!(machine_from_xml("<type machine=''>"), None);
+    }
+
+    #[test]
+    fn write_domain_xml_keeps_the_machine_type_of_an_existing_vm() {
+        let dir = std::env::temp_dir().join(format!("virtum-machine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("disk.qcow2");
+        let iso = dir.join("cloud-init.iso");
+        std::fs::write(&disk, b"").unwrap();
+        std::fs::write(&iso, b"").unwrap();
+        let spec = DomainSpec {
+            vm_id: "vm-machine",
+            ram_mb: 1024,
+            vcpus: 1,
+            disk_path: &disk,
+            iso_path: &iso,
+            nics: vec![VmNic::LibvirtNetwork {
+                name: "default".into(),
+            }],
+            nic_mac: None,
+            filesystems: Vec::new(),
+        };
+        // Nouvelle VM : alias q35.
+        let path = write_domain_xml(&dir, &spec).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("machine='q35'"));
+        // VM créée avant 1.4.2 : son type figé est conservé.
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("machine='q35'", "machine='pc-q35-7.2'");
+        std::fs::write(&path, old).unwrap();
+        write_domain_xml(&dir, &spec).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("machine='pc-q35-7.2'"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_ram_vcpu_from_virtum_config() {
