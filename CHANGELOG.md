@@ -11,7 +11,8 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 ### Plateformes
 
 - **Ubuntu 22.04** (paquet `.deb`) : validé avec Virtum 1.4.2, dans une VM (6 vCPU, 8 Go, virtualisation imbriquée) sur un hôte Ubuntu 24.04. Noyau 5.15, libvirt 8.0.0, QEMU 6.2, socat 1.7.4 (repli `TCP-LISTEN`). `virtum doctor` (15/15), VM seule, lab d'exemple avec ports et provision, instantané de lab, `make smoke-lab`. Dossiers partagés indisponibles, comme sur Debian 12 : pas de paquet `virtiofsd` (Virtum les refuse avec un message clair). Le réseau `default` d'Ubuntu choisit seul un sous-réseau libre. Avec Virtum 1.4.1, aucune VM ne démarre sur ce système (type de machine).
-- Ubuntu 24.04 revérifié avec la 1.4.2 (`make smoke-lab`) ; les VM existantes gardent leur type de machine.
+- **Ubuntu 26.04** (paquet `.deb`) : validé comme hôte avec Virtum 1.4.2, même protocole, dossiers partagés compris (noyau 7.0, libvirt 12.0, QEMU 10.2, socat 1.8.1).
+- Revérifiés avec la 1.4.2, même protocole : Debian 13, Fedora 45 et Arch Linux (résultats identiques à la 1.4.1), et Ubuntu 24.04 (`make smoke-lab`). Type de machine choisi par libvirt : `pc-q35-6.2` (Ubuntu 22.04), `pc-q35-noble` (Ubuntu 24.04), `pc-q35-10.0` (Debian 13), `pc-q35-10.2` (Ubuntu 26.04), `pc-q35-11.1` (Fedora, Arch). Les VM existantes gardent le leur.
 
 ### Documentation
 
