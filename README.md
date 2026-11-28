@@ -280,7 +280,7 @@ Threat model, guarantees and limits: [SECURITY.md](./SECURITY.md) (in French). T
 
 ## Contributing
 
-Contributions are welcome: see [CONTRIBUTING.en.md](./CONTRIBUTING.en.md). `make check` runs formatting, clippy, the tests and the dependency audit; `make smoke-lab` checks a real lab end to end.
+Contributions are welcome: see [CONTRIBUTING.md](./CONTRIBUTING.md). `make check` runs formatting, clippy, the tests and the dependency audit; `make smoke-lab` checks a real lab end to end.
 
 ## License
 

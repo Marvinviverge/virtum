@@ -1,7 +1,7 @@
 <!--
 English or French, as you prefer. / En anglais ou en français, au choix.
 The pull request targets `develop`. / La pull request cible `develop`.
-See / Voir CONTRIBUTING.en.md, CONTRIBUTING.md.
+See / Voir CONTRIBUTING.md, CONTRIBUTING.fr.md.
 -->
 
 ## What and why / Quoi et pourquoi
