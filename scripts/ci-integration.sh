@@ -127,7 +127,7 @@ elif grep -q "read-only shares unavailable" <<< "$doctor_out"; then
   if "$VIRTUM" ps -a | grep -q "ci-mnt"; then fail "VM créée malgré le refus"; fi
   echo "lecture seule impossible sur cet hôte : refus clair ; essai d'un partage rw"
   mkdir -p "$WORK/rw"
-  printf 'name: ci-rw\nmachines:\n  m:\n    os: debian-13\n    mounts:\n      - ./out:~/out:rw\n' > "$WORK/rw/Virtumfile"
+  printf 'name: ci-rw\nsubnet: 10.99.0.0/24\nmachines:\n  m:\n    os: debian-13\n    mounts:\n      - ./out:~/out:rw\n' > "$WORK/rw/Virtumfile"
   check_rw_share "$WORK/rw/Virtumfile"
 else
   "$VIRTUM" up -f "$lab/Virtumfile"
