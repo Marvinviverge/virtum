@@ -1,7 +1,7 @@
 # Contrôles à chaque PR et à chaque push sur main et develop :
 #   check, dependencies : format, clippy, tests, dépendances ;
 #   paquets : .deb et archive construits comme en release, contenu et glibc vérifiés ;
-#   scripts, docs : shellcheck, liens relatifs de la documentation ;
+#   scripts, docs : shellcheck, liens relatifs et ancres de la documentation ;
 #   vm : de vraies VM (KVM) sur Ubuntu 22.04 et 24.04 avec le .deb de la PR
 #        (scripts/ci-integration.sh).
 # Les autres systèmes (Debian, Fedora, Arch, VM imbriquée) se valident avant chaque release
@@ -150,10 +150,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
-        with:
-          args: --offline --include-fragments --no-progress './*.md' '.github/**/*.md'
-          fail: true
+      - name: Liens de la documentation
+        run: python3 -I scripts/check-doc-links.py
 
   # De vraies VM : le .deb de la PR, installé comme le dit le README, puis scripts/ci-integration.sh.
   # Ubuntu 22.04 (QEMU 6.2, socat 1.7, sans virtiofsd) et 24.04 (QEMU 8.2, avec virtiofsd).
