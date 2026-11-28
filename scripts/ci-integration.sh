@@ -31,6 +31,10 @@ vm_ssh() {
     -o GlobalKnownHostsFile=/dev/null -o "HostKeyAlias=$id" "virtum@$ip" "$@"
 }
 
+# Répond « y » aux confirmations. Pas de « yes | » : avec pipefail, yes reçoit SIGPIPE
+# quand la commande se termine, et le pipeline échoue.
+confirm() { printf 'y\ny\ny\n' | "$@"; }
+
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/" || true; }
 
 [[ -x "$VIRTUM" ]] || fail "binaire introuvable : $VIRTUM"
@@ -57,7 +61,7 @@ echo "type de machine : $machine"
 "$VIRTUM" start ci-vm
 ip="$(vm_field ci-vm 7)"
 [[ "$(vm_ssh "$id" "$ip" hostname)" == ci-vm ]] || fail "SSH impossible après start"
-yes | "$VIRTUM" destroy ci-vm
+confirm "$VIRTUM" destroy ci-vm
 if "$VIRTUM" ps -a | grep -q "^ci-vm "; then fail "ci-vm toujours listée après destroy"; fi
 [[ ! -d "$STATE/instances/$id" ]] || fail "dossier d'instance encore présent"
 end
@@ -75,10 +79,10 @@ web_id="$(vm_field web 3)"; web_ip="$(vm_field web 7)"
 vm_ssh "$web_id" "$web_ip" sudo rm -f /var/www/html/index.nginx-debian.html
 code="$(http_code)"; echo "après casse : HTTP $code"
 [[ "$code" != 200 ]] || fail "la casse n'a pas eu d'effet"
-yes | "$VIRTUM" snapshot restore ci-avant -f "$ROOT/examples/Virtumfile"
+confirm "$VIRTUM" snapshot restore ci-avant -f "$ROOT/examples/Virtumfile"
 for _ in $(seq 1 30); do [[ "$(http_code)" == 200 ]] && break; sleep 2; done
 [[ "$(http_code)" == 200 ]] || fail "nginx ne répond pas après la restauration"
-yes | "$VIRTUM" down -f "$ROOT/examples/Virtumfile" --destroy
+confirm "$VIRTUM" down -f "$ROOT/examples/Virtumfile" --destroy
 end
 
 step "Dossiers partagés"
@@ -108,7 +112,7 @@ else
   if vm_ssh "$m_id" "$m_ip" touch src/x 2>/dev/null; then fail "partage en lecture seule inscriptible"; fi
   vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
   [[ "$(cat "$lab/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
-  yes | "$VIRTUM" down -f "$lab/Virtumfile" --destroy --purge
+  confirm "$VIRTUM" down -f "$lab/Virtumfile" --destroy --purge
 fi
 end
 
