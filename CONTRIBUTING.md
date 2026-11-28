@@ -22,7 +22,7 @@ Thank you for your interest. Bug reports, ideas and fixes are welcome. Exchanges
    If you touch networking, shares or the VM lifecycle, also run a real lab (`make smoke-lab`) and say so in the pull request.
 4. Add a test for every bug or security fix: a regression must make a test fail.
 
-CI runs these checks again on every pull request.
+CI runs these checks again on every pull request, builds the `.deb` package and the archive, and runs real VMs on Ubuntu 22.04 and 24.04 with the package of the pull request (`scripts/ci-integration.sh`). Other systems (Debian, Fedora, Arch, Ubuntu 26.04) are checked before each release.
 
 ## Signing off commits (DCO)
 
