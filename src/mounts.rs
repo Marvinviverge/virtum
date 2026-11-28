@@ -738,7 +738,43 @@ pub fn read_only_backend(virtiofsd: &Path) -> Option<ReadOnlyBackend> {
     if virtiofsd_supports_readonly(virtiofsd) {
         return Some(ReadOnlyBackend::Native);
     }
-    resolve_bwrap_path().map(ReadOnlyBackend::Bwrap)
+    resolve_bwrap_path()
+        .filter(|bwrap| bwrap_usable(bwrap))
+        .map(ReadOnlyBackend::Bwrap)
+}
+
+/// bubblewrap peut-il créer son espace de noms ? Sur Ubuntu 24.04, AppArmor restreint les
+/// espaces de noms utilisateur (`kernel.apparmor_restrict_unprivileged_userns = 1`) :
+/// bwrap échoue (« setting up uid map: Permission denied ») et virtiofsd ne démarre jamais.
+/// Essai réel, avec les mêmes options de montage que pour virtiofsd.
+fn bwrap_usable(bwrap: &Path) -> bool {
+    Command::new(bwrap)
+        .args(["--dev-bind", "/", "/", "--ro-bind", "/", "/", "--", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Refus avant toute création si un partage en lecture seule ne peut pas l'être.
+pub fn ensure_read_only_possible(virtiofsd: &Path, mount_name: &str) -> Result<()> {
+    read_only_backend(virtiofsd)
+        .map(|_| ())
+        .with_context(|| read_only_unavailable(mount_name))
+}
+
+fn read_only_unavailable(mount_name: &str) -> String {
+    tr!(
+        fr: "Volume '{mount_name}' en lecture seule : ce virtiofsd n'a pas `--readonly` et \
+         bubblewrap est absent ou bloqué (sur Ubuntu 24.04, AppArmor restreint les espaces de \
+         noms utilisateur). Installez bubblewrap s'il manque, ou déclarez le partage en \
+         écriture (`./dossier:~/chemin:rw`) : la VM pourra alors y écrire.",
+        en: "Read-only volume '{mount_name}': this virtiofsd has no `--readonly` and \
+         bubblewrap is missing or blocked (on Ubuntu 24.04, AppArmor restricts user \
+         namespaces). Install bubblewrap if it is missing, or declare the share writable \
+         (`./folder:~/path:rw`): the VM will then be able to write to it."
+    )
 }
 
 fn start_virtiofsd(
@@ -784,16 +820,7 @@ fn start_virtiofsd(
     // la VM ne protège rien). virtiofsd ≥ 1.11 a `--readonly` ; sinon il tourne sous
     // bubblewrap, dans un espace de noms où le dossier partagé est monté en lecture seule.
     let backend = if read_only {
-        Some(read_only_backend(&virtiofsd).with_context(|| {
-            tr!(
-                fr: "Volume '{mount_name}' en lecture seule : ce virtiofsd n'a pas `--readonly` et \
-                 bubblewrap est absent. Installez-le (sudo apt install bubblewrap) ou déclarez \
-                 le partage `rw: true`.",
-                en: "Read-only volume '{mount_name}': this virtiofsd has no `--readonly` and \
-                 bubblewrap is missing. Install it (sudo apt install bubblewrap) or declare \
-                 the share `rw: true`."
-            )
-        })?)
+        Some(read_only_backend(&virtiofsd).with_context(|| read_only_unavailable(mount_name))?)
     } else {
         None
     };
@@ -885,15 +912,42 @@ fn start_virtiofsd(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let log_hint = instance_dir.join(format!("virtiofs-{mount_name}.log"));
-    bail!(tr!(
-        fr: "Timeout en attendant le socket virtiofsd {}. \
-         Consultez {} et `ps aux | grep virtiofsd`.",
-        en: "Timed out waiting for the virtiofsd socket {}. \
-         Check {} and `ps aux | grep virtiofsd`.",
-        socket.display(),
-        log_hint.display()
-    ));
+    let log_path = instance_dir.join(format!("virtiofs-{mount_name}.log"));
+    // Le dossier de l'instance (et ce journal) est supprimé au nettoyage de la VM ratée :
+    // la fin du journal est recopiée dans le message.
+    match log_tail(&log_path, VIRTIOFSD_LOG_LINES) {
+        Some(tail) => bail!(tr!(
+            fr: "Timeout en attendant le socket virtiofsd {}. Fin du journal de virtiofsd :\n{tail}",
+            en: "Timed out waiting for the virtiofsd socket {}. End of the virtiofsd log:\n{tail}",
+            socket.display()
+        )),
+        None => bail!(tr!(
+            fr: "Timeout en attendant le socket virtiofsd {}, sans message de virtiofsd. \
+             Vérifiez `virtum doctor` et `ps aux | grep virtiofsd`.",
+            en: "Timed out waiting for the virtiofsd socket {}, with no message from virtiofsd. \
+             Check `virtum doctor` and `ps aux | grep virtiofsd`.",
+            socket.display()
+        )),
+    }
+}
+
+/// Nombre de lignes du journal de virtiofsd recopiées dans un message d'erreur.
+const VIRTIOFSD_LOG_LINES: usize = 12;
+
+/// Dernières lignes non vides d'un journal (au plus 8 Kio lus en fin de fichier), indentées,
+/// caractères de contrôle neutralisés. `None` si le fichier est absent ou vide.
+fn log_tail(path: &Path, lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = crate::output::sanitize_terminal(&String::from_utf8_lossy(&buf));
+    let kept: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = kept.len().saturating_sub(lines);
+    let tail: Vec<String> = kept[start..].iter().map(|l| format!("  {l}")).collect();
+    (!tail.is_empty()).then(|| tail.join("\n"))
 }
 
 fn daemon_running(pid: u32) -> bool {
@@ -1311,6 +1365,23 @@ pub fn format_mount_list(mounts: &[MountSpec]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_tail_keeps_the_last_lines_without_control_characters() {
+        let dir = std::env::temp_dir().join(format!("virtum-logtail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("virtiofs-src.log");
+        assert_eq!(log_tail(&log, 3), None);
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(log_tail(&log, 3), None);
+        std::fs::write(&log, "a\n\nb\nc\x1b[31m rouge\x1b[0m\nd\n").unwrap();
+        // Les séquences de terminal restent visibles, neutralisées (sanitize_terminal).
+        assert_eq!(
+            log_tail(&log, 3).unwrap(),
+            "  b\n  c\\u{1b}[31m rouge\\u{1b}[0m\n  d"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn selinux_enforce_value_reads_sysfs_content() {

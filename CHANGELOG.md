@@ -2,7 +2,20 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
-## [Non publié]
+## [1.4.2] - 2026-11-28
+
+### Corrections
+
+- **Ubuntu 22.04 et QEMU antérieur à 7.2** : aucune VM ne démarrait (« does not support machine type 'pc-q35-7.2' »). Les nouvelles VM demandent `q35`, que libvirt remplace par la version la plus récente que connaît le QEMU installé. Une VM existante garde son type de machine, même après `virtum apply`.
+- **Dossiers partagés avec un compte dont l'UID n'est pas 1000** (comptes d'annuaire LDAP/AD, deuxième compte, CI) : la VM ne pouvait ni lire ni écrire les partages (« Permission denied », « Operation not permitted »), car son utilisateur avait toujours l'UID et le GID 1000. L'utilisateur des nouvelles VM reçoit désormais l'UID et le GID du compte qui lance Virtum (sauf root et comptes système). Testé avec un compte UID 1234567 / GID 1001 et un compte UID 2000123 / groupe `users` (GID 100) : lecture seule imposée, fichiers écrits par la VM appartenant au compte de l'hôte. Les VM existantes gardent leur utilisateur.
+- **Ubuntu 24.04 : partages en lecture seule** : son virtiofsd (1.10) n'a pas `--readonly`, et Virtum impose alors la lecture seule avec bubblewrap ; or Ubuntu 24.04 restreint les espaces de noms utilisateur (AppArmor), ce qui bloque bubblewrap dans une session normale. Le partage échouait après 5 s (« Timed out waiting for the virtiofsd socket »). Virtum essaie désormais réellement bubblewrap : si la lecture seule ne peut pas être imposée, `virtum doctor` le signale et le partage est refusé avant toute création, avec un message clair. Les partages `rw` fonctionnent. Les autres systèmes validés ont un virtiofsd avec `--readonly` et ne sont pas concernés. SECURITY.md documente l'option d'un profil AppArmor pour bubblewrap, avec son coût en sécurité.
+- **Dossiers partagés : virtiofsd qui ne démarre pas** : le message renvoyait vers le journal de virtiofsd, que Virtum supprime aussitôt en nettoyant la VM ratée. Les dernières lignes de ce journal sont désormais recopiées dans le message d'erreur.
+
+### Plateformes
+
+- **Ubuntu 22.04** (paquet `.deb`) : validé avec Virtum 1.4.2, dans une VM (6 vCPU, 8 Go, virtualisation imbriquée) sur un hôte Ubuntu 24.04. Noyau 5.15, libvirt 8.0.0, QEMU 6.2, socat 1.7.4 (repli `TCP-LISTEN`). `virtum doctor` (15/15), VM seule, lab d'exemple avec ports et provision, instantané de lab, `make smoke-lab`. Dossiers partagés indisponibles, comme sur Debian 12 : pas de paquet `virtiofsd` (Virtum les refuse avec un message clair). Le réseau `default` d'Ubuntu choisit seul un sous-réseau libre. Avec Virtum 1.4.1, aucune VM ne démarre sur ce système (type de machine).
+- **Ubuntu 26.04** (paquet `.deb`) : validé comme hôte avec Virtum 1.4.2, même protocole, dossiers partagés compris (noyau 7.0, libvirt 12.0, QEMU 10.2, socat 1.8.1).
+- Revérifiés avec la 1.4.2, même protocole : Debian 13, Fedora 45 et Arch Linux (résultats identiques à la 1.4.1), et Ubuntu 24.04 (`make smoke-lab`). Type de machine choisi par libvirt : `pc-q35-6.2` (Ubuntu 22.04), `pc-q35-noble` (Ubuntu 24.04), `pc-q35-10.0` (Debian 13), `pc-q35-10.2` (Ubuntu 26.04), `pc-q35-11.1` (Fedora, Arch). Les VM existantes gardent le leur.
 
 ### Documentation
 
