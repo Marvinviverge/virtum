@@ -280,7 +280,7 @@ Modèle de menace, garanties et limites : [SECURITY.md](./SECURITY.md). Pour sig
 
 ## Contribuer
 
-Les contributions sont bienvenues : voir [CONTRIBUTING.md](./CONTRIBUTING.md). `make check` lance le format, clippy, les tests et l'audit des dépendances ; `make smoke-lab` vérifie un vrai lab de bout en bout.
+Les contributions sont bienvenues : voir [CONTRIBUTING.fr.md](./CONTRIBUTING.fr.md). `make check` lance le format, clippy, les tests et l'audit des dépendances ; `make smoke-lab` vérifie un vrai lab de bout en bout.
 
 ## Licence
 
