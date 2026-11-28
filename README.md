@@ -1,8 +1,25 @@
-# Virtum
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/hero-dark.png">
+    <img alt="Virtum — VMs, made simple. A Virtumfile describes a two-VM lab; virtum up creates it, virtum shell opens a session in the VM." src="./assets/readme/hero-light.png" width="100%">
+  </picture>
+</p>
 
-**English** | [Français](./README.fr.md)
+<p align="center">
+  <a href="https://virtum.dev/en/"><b>Website</b></a> &nbsp;·&nbsp;
+  <a href="https://virtum.dev/en/docs/installation"><b>Documentation</b></a> &nbsp;·&nbsp;
+  <a href="https://virtum.dev/en/download"><b>Download</b></a> &nbsp;·&nbsp;
+  <a href="./CHANGELOG.md"><b>Changelog</b></a> &nbsp;·&nbsp;
+  <a href="./README.fr.md"><b>Français</b></a>
+</p>
 
-**VMs, made simple.**
+<p align="center">
+  <a href="https://github.com/Marvinviverge/virtum/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Marvinviverge/virtum?color=007ec6"></a>
+  <a href="https://github.com/Marvinviverge/virtum/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Marvinviverge/virtum/actions/workflows/ci.yml/badge.svg?branch=develop"></a>
+  <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-007ec6"></a>
+  <img alt="Platform: Linux, KVM" src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20KVM-0f766e">
+  <img alt="Made with Rust" src="https://img.shields.io/badge/made%20with-Rust-dea584">
+</p>
 
 Virtum runs local virtual machines and multi-VM labs with a Docker-like experience: `virtum run`, `virtum ps`, `virtum shell`, and a `Virtumfile` to describe a whole lab. VMs run on KVM and libvirt, on your own Linux machine.
 
@@ -18,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 2026-11-28 | **Ubuntu 22.04 and 26.04** validated: VMs start on QEMU older than 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 2026-11-26 | **Fedora and Arch Linux** validated; ports fixed on systems without `which`; shared folders on Arch. |
 | [**1.4.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.0) · 2026-11-24 | **Virtum in English or French**, help included, following the system language; `virtum config set language en` to choose. |
 | [**1.3.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.3.0) · 2026-11-23 | **Debian 13 and Ubuntu 26.04** by default; installation fixed on Debian 12; images pinned to dated versions. |
@@ -36,7 +54,7 @@ Full history: [CHANGELOG.md](./CHANGELOG.md) (in French).
 
 ## Installation
 
-Requirements: Linux x86_64 with KVM (virtualization enabled in the BIOS/UEFI), glibc 2.34 or newer. Tested end to end on Ubuntu 24.04, Debian 13, Debian 12, Fedora 45 and Arch Linux (Fedora and Arch: Virtum 1.4.1 or newer); Ubuntu 22.04 is not validated yet.
+Requirements: Linux x86_64 with KVM (virtualization enabled in the BIOS/UEFI), glibc 2.34 or newer. Tested end to end on Ubuntu 26.04, Ubuntu 24.04, Ubuntu 22.04, Debian 13, Debian 12, Fedora 45 and Arch Linux (Fedora and Arch: Virtum 1.4.1 or newer; Ubuntu 22.04: 1.4.2 or newer).
 
 KVM is required: a Linux workstation or a dedicated server works, but a regular VPS usually does not expose KVM. Check that `/dev/kvm` exists.
 
@@ -46,7 +64,7 @@ KVM is required: a Linux workstation or a dedicated server works, but a regular 
 virsh -c qemu:///system net-autostart default && virsh -c qemu:///system net-start default
 ```
 
-On Debian 12 and Ubuntu 22.04, shared folders (`mounts:`) are not available: the `virtiofsd` package does not exist there. VMs, labs, ports, Ansible and snapshots work. The same goes for Fedora with SELinux in enforcing mode (see below).
+On Debian 12 and Ubuntu 22.04, shared folders (`mounts:`) are not available: the `virtiofsd` package does not exist there. VMs, labs, ports, Ansible and snapshots work. The same goes for Fedora with SELinux in enforcing mode (see below). On Ubuntu 24.04, only `rw` shares work: its `virtiofsd` (1.10) has no `--readonly`, and the fallback (bubblewrap) is blocked by AppArmor's user namespace restriction. An AppArmor profile can lift this, at a security cost for the whole machine: see [SECURITY.md](./SECURITY.md#ubuntu-2404--partages-en-lecture-seule-et-apparmor) (in French).
 
 **Inside a VM (nested virtualization)**: Virtum also runs inside a Linux VM, as long as the hypervisor exposes virtualization to it (`/dev/kvm` exists in the VM: CPU in `host-passthrough` mode, `nested=1` on the host's `kvm_intel` or `kvm_amd` module). Validated with Virtum 1.4.0 in a Debian 13 VM on an Ubuntu 24.04 host running KVM/libvirt (Proxmox, VMware and Hyper-V not tested): VMs, labs with ports and provisioning, snapshots, shared folders and `make smoke-lab`. Creating a VM takes about 40% longer than on the bare host (measured on one laptop: 16 s → 22 s for a single VM, 24 s → 34 s for a lab VM without provisioning). The bridge network was not tested in this setup. This does not make Virtum multi-user: each VM runs its own Virtum, for one person. For a shared server with one VM per person, see [SECURITY.md](./SECURITY.md) (in French).
 
@@ -263,7 +281,7 @@ Threat model, guarantees and limits: [SECURITY.md](./SECURITY.md) (in French). T
 
 ## Contributing
 
-Contributions are welcome: see [CONTRIBUTING.en.md](./CONTRIBUTING.en.md). `make check` runs formatting, clippy, the tests and the dependency audit; `make smoke-lab` checks a real lab end to end.
+Contributions are welcome: see [CONTRIBUTING.md](./CONTRIBUTING.md). `make check` runs formatting, clippy, the tests and the dependency audit; `make smoke-lab` checks a real lab end to end.
 
 ## License
 

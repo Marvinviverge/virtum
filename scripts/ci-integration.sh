@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Test d'intégration avec de vraies VM, sans interaction : lancé par la CI (job « vm ») sur
+# Ubuntu 22.04 et 24.04, et utilisable à la main sur un hôte prêt (virtum doctor OK).
+#   VIRTUM_BIN=/usr/bin/virtum scripts/ci-integration.sh
+# Couvre : doctor, VM seule (run, SSH à clé épinglée, stop, start, destroy), lab d'exemple
+# (scripts/smoke-test-lab.sh : ports, ping entre VM), instantané de lab, dossiers partagés
+# (lecture seule imposée, rw visible sur l'hôte, ou refus clair si virtiofsd manque).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VIRTUM="${VIRTUM_BIN:-$ROOT/target/release/virtum}"
+STATE="${VIRTUM_STATE_DIR:-/var/lib/virtum}"
+KEY="$STATE/keys/virtum_id_ed25519"
+HTTP_PORT=18098
+export VIRTUM_LANG=en
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+step() { echo; echo "::group::$*"; }
+end() { echo "::endgroup::"; }
+fail() { echo "::error::$*" >&2; exit 1; }
+
+# Colonnes de « virtum ps » pour une VM en marche : NAME LAB ID OS STATUS DISK IP…
+vm_field() { "$VIRTUM" ps | awk -v n="$1" -v f="$2" '$1 == n { print $f; exit }'; }
+
+# SSH avec la clé d'hôte épinglée par Virtum (garantie G2 de SECURITY.md).
+vm_ssh() {
+  local id="$1" ip="$2"; shift 2
+  ssh -F /dev/null -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+    -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$STATE/instances/$id/known_hosts" \
+    -o GlobalKnownHostsFile=/dev/null -o "HostKeyAlias=$id" "virtum@$ip" "$@"
+}
+
+# Répond « y » aux confirmations. Pas de « yes | » : avec pipefail, yes reçoit SIGPIPE
+# quand la commande se termine, et le pipeline échoue.
+confirm() { printf 'y\ny\ny\n' | "$@"; }
+
+http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/" || true; }
+
+[[ -x "$VIRTUM" ]] || fail "binaire introuvable : $VIRTUM"
+"$VIRTUM" --version
+
+step "virtum doctor"
+"$VIRTUM" doctor
+end
+
+step "Images"
+"$VIRTUM" pull debian-13
+"$VIRTUM" pull ubuntu-26.04
+end
+
+step "VM seule : run, ssh, stop, start, destroy"
+"$VIRTUM" run --name ci-vm --os debian-13
+id="$(vm_field ci-vm 3)"; ip="$(vm_field ci-vm 7)"
+[[ "$id" == vm-* && -n "$ip" ]] || fail "VM ci-vm absente de virtum ps"
+[[ "$(vm_ssh "$id" "$ip" hostname)" == ci-vm ]] || fail "nom d'hôte inattendu"
+machine="$(virsh -c qemu:///system dumpxml "$id" | grep -o "machine='[^']*'")"
+echo "type de machine : $machine"
+"$VIRTUM" stop ci-vm
+"$VIRTUM" ps -a | grep -q "^ci-vm .*shut off" || fail "ci-vm n'est pas arrêtée"
+"$VIRTUM" start ci-vm
+ip="$(vm_field ci-vm 7)"
+[[ "$(vm_ssh "$id" "$ip" hostname)" == ci-vm ]] || fail "SSH impossible après start"
+confirm "$VIRTUM" destroy ci-vm
+if "$VIRTUM" ps -a | grep -q "^ci-vm "; then fail "ci-vm toujours listée après destroy"; fi
+[[ ! -d "$STATE/instances/$id" ]] || fail "dossier d'instance encore présent"
+end
+
+step "Lab d'exemple (smoke-test-lab.sh)"
+VIRTUM_BIN="$VIRTUM" bash "$ROOT/scripts/smoke-test-lab.sh"
+end
+
+step "Instantané de lab : create, casse, restore"
+"$VIRTUM" up -f "$ROOT/examples/Virtumfile"
+"$VIRTUM" snapshot create ci-avant -f "$ROOT/examples/Virtumfile"
+for _ in $(seq 1 30); do [[ "$(http_code)" == 200 ]] && break; sleep 2; done
+[[ "$(http_code)" == 200 ]] || fail "nginx ne répond pas après l'instantané"
+web_id="$(vm_field web 3)"; web_ip="$(vm_field web 7)"
+vm_ssh "$web_id" "$web_ip" sudo rm -f /var/www/html/index.nginx-debian.html
+code="$(http_code)"; echo "après casse : HTTP $code"
+[[ "$code" != 200 ]] || fail "la casse n'a pas eu d'effet"
+confirm "$VIRTUM" snapshot restore ci-avant -f "$ROOT/examples/Virtumfile"
+for _ in $(seq 1 30); do [[ "$(http_code)" == 200 ]] && break; sleep 2; done
+[[ "$(http_code)" == 200 ]] || fail "nginx ne répond pas après la restauration"
+confirm "$VIRTUM" down -f "$ROOT/examples/Virtumfile" --destroy
+end
+
+step "Dossiers partagés"
+# Diagnostic : la lecture seule passe par bubblewrap quand virtiofsd n'a pas --readonly.
+echo "virtiofsd : $(/usr/libexec/virtiofsd --version 2>&1 | head -1 || echo absent)"
+echo "apparmor_restrict_unprivileged_userns = $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo -)"
+if bwrap --ro-bind / / true 2> "$WORK/bwrap.err"; then echo "bubblewrap : OK"; else echo "bubblewrap : ÉCHEC — $(cat "$WORK/bwrap.err")"; fi
+lab="$WORK/mnt"
+mkdir -p "$lab/src"
+echo depuis-hote > "$lab/src/hello.txt"
+cat > "$lab/Virtumfile" <<'EOF'
+name: ci-mnt
+machines:
+  m:
+    os: debian-13
+    mounts:
+      - ./src:~/src
+      - ./out:~/out:rw
+EOF
+doctor_out="$("$VIRTUM" doctor 2>&1)"
+check_rw_share() { # partage rw : la VM écrit, l'hôte lit
+  "$VIRTUM" up -f "$1"
+  m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
+  vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
+  [[ "$(cat "$(dirname "$1")/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  confirm "$VIRTUM" down -f "$1" --destroy --purge
+}
+if grep -q "shared folders (\`mounts:\`) do not" <<< "$doctor_out"; then
+  # virtiofsd absent ou incompatible (Debian 12, Ubuntu 22.04), SELinux enforcing : refus attendu.
+  if "$VIRTUM" up -f "$lab/Virtumfile" > "$WORK/up.log" 2>&1; then
+    fail "dossiers partagés acceptés alors que doctor les dit indisponibles"
+  fi
+  grep -q "Shared folders (\`mounts:\`) unavailable" "$WORK/up.log" || { cat "$WORK/up.log"; fail "refus sans message clair"; }
+  echo "dossiers partagés indisponibles sur cet hôte : refus clair, comme attendu"
+elif grep -q "read-only shares unavailable" <<< "$doctor_out"; then
+  # Lecture seule impossible (Ubuntu 24.04 : virtiofsd sans --readonly, bubblewrap bloqué) :
+  # refus clair avant toute création, puis un partage rw doit fonctionner.
+  if "$VIRTUM" up -f "$lab/Virtumfile" > "$WORK/up.log" 2>&1; then
+    fail "partage en lecture seule accepté alors que doctor le dit impossible"
+  fi
+  grep -q "Read-only volume 'src'" "$WORK/up.log" || { cat "$WORK/up.log"; fail "refus sans message clair"; }
+  if "$VIRTUM" ps -a | grep -q "ci-mnt"; then fail "VM créée malgré le refus"; fi
+  echo "lecture seule impossible sur cet hôte : refus clair ; essai d'un partage rw"
+  mkdir -p "$WORK/rw"
+  printf 'name: ci-rw\nsubnet: 10.99.0.0/24\nmachines:\n  m:\n    os: debian-13\n    mounts:\n      - ./out:~/out:rw\n' > "$WORK/rw/Virtumfile"
+  check_rw_share "$WORK/rw/Virtumfile"
+else
+  "$VIRTUM" up -f "$lab/Virtumfile"
+  m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
+  [[ "$(vm_ssh "$m_id" "$m_ip" cat src/hello.txt)" == depuis-hote ]] || fail "partage en lecture illisible"
+  if vm_ssh "$m_id" "$m_ip" touch src/x 2>/dev/null; then fail "partage en lecture seule inscriptible"; fi
+  vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
+  [[ "$(cat "$lab/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  confirm "$VIRTUM" down -f "$lab/Virtumfile" --destroy --purge
+fi
+end
+
+step "État final"
+"$VIRTUM" ps -a
+end
+echo "OK — intégration réussie."

@@ -1,8 +1,25 @@
-# Virtum
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/hero-dark-fr.png">
+    <img alt="Virtum — La VM, tout simplement. Un Virtumfile décrit un lab de deux VM ; virtum up le crée, virtum shell ouvre une session dans la VM." src="./assets/readme/hero-light-fr.png" width="100%">
+  </picture>
+</p>
 
-[English](./README.md) | **Français**
+<p align="center">
+  <a href="https://virtum.dev"><b>Site</b></a> &nbsp;·&nbsp;
+  <a href="https://virtum.dev/docs/installation"><b>Documentation</b></a> &nbsp;·&nbsp;
+  <a href="https://virtum.dev/telecharger"><b>Télécharger</b></a> &nbsp;·&nbsp;
+  <a href="./CHANGELOG.md"><b>Changelog</b></a> &nbsp;·&nbsp;
+  <a href="./README.md"><b>English</b></a>
+</p>
 
-**La VM, tout simplement.**
+<p align="center">
+  <a href="https://github.com/Marvinviverge/virtum/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Marvinviverge/virtum?color=007ec6"></a>
+  <a href="https://github.com/Marvinviverge/virtum/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Marvinviverge/virtum/actions/workflows/ci.yml/badge.svg?branch=develop"></a>
+  <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-007ec6"></a>
+  <img alt="Platform: Linux, KVM" src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20KVM-0f766e">
+  <img alt="Made with Rust" src="https://img.shields.io/badge/made%20with-Rust-dea584">
+</p>
 
 Virtum lance des machines virtuelles locales et des labs multi-VM avec une expérience proche de Docker : `virtum run`, `virtum ps`, `virtum shell`, et un fichier `Virtumfile` pour décrire un lab entier. Les VM tournent sur KVM et libvirt, sur votre propre machine Linux.
 
@@ -18,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 28/11/2026 | **Ubuntu 22.04 et 26.04** validés : les VM démarrent avec un QEMU antérieur à 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 26/11/2026 | **Fedora et Arch Linux** validés ; ports corrigés sur les systèmes sans `which` ; dossiers partagés sur Arch. |
 | [**1.4.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.0) · 24/11/2026 | **Virtum en français ou en anglais**, aide comprise, selon la langue du système ; `virtum config set language en` pour choisir. |
 | [**1.3.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.3.0) · 23/11/2026 | **Debian 13 et Ubuntu 26.04** par défaut ; installation corrigée sur Debian 12 ; images épinglées sur des versions datées. |
@@ -36,7 +54,7 @@ Historique complet : [CHANGELOG.md](./CHANGELOG.md).
 
 ## Installation
 
-Prérequis : Linux x86_64 avec KVM (virtualisation activée dans le BIOS/UEFI), glibc 2.34 ou plus récente. Testé de bout en bout sur Ubuntu 24.04, Debian 13, Debian 12, Fedora 45 et Arch Linux (Fedora et Arch : Virtum 1.4.1 ou plus récent) ; Ubuntu 22.04 n'est pas encore validé.
+Prérequis : Linux x86_64 avec KVM (virtualisation activée dans le BIOS/UEFI), glibc 2.34 ou plus récente. Testé de bout en bout sur Ubuntu 26.04, Ubuntu 24.04, Ubuntu 22.04, Debian 13, Debian 12, Fedora 45 et Arch Linux (Fedora et Arch : Virtum 1.4.1 ou plus récent ; Ubuntu 22.04 : 1.4.2 ou plus récent).
 
 KVM est indispensable : un poste Linux ou un serveur dédié conviennent, mais un VPS classique n'expose généralement pas KVM. Vérifiez que `/dev/kvm` existe.
 
@@ -46,7 +64,7 @@ KVM est indispensable : un poste Linux ou un serveur dédié conviennent, mais u
 virsh -c qemu:///system net-autostart default && virsh -c qemu:///system net-start default
 ```
 
-Sur Debian 12 et Ubuntu 22.04, les dossiers partagés (`mounts:`) ne sont pas disponibles : le paquet `virtiofsd` n'y existe pas. VM, labs, ports, Ansible et instantanés y fonctionnent. De même sur Fedora avec SELinux en mode enforcing (voir plus bas).
+Sur Debian 12 et Ubuntu 22.04, les dossiers partagés (`mounts:`) ne sont pas disponibles : le paquet `virtiofsd` n'y existe pas. VM, labs, ports, Ansible et instantanés y fonctionnent. De même sur Fedora avec SELinux en mode enforcing (voir plus bas). Sur Ubuntu 24.04, seuls les partages `rw` fonctionnent : son `virtiofsd` (1.10) n'a pas `--readonly`, et le repli (bubblewrap) est bloqué par la restriction AppArmor des espaces de noms utilisateur. Un profil AppArmor peut lever cette limite, au prix d'un affaiblissement de la sécurité de toute la machine : voir [SECURITY.md](./SECURITY.md#ubuntu-2404--partages-en-lecture-seule-et-apparmor).
 
 **Dans une VM (virtualisation imbriquée)** : Virtum fonctionne aussi dans une VM Linux, si l'hyperviseur lui expose la virtualisation (`/dev/kvm` existe dans la VM : CPU en mode `host-passthrough`, `nested=1` sur le module `kvm_intel` ou `kvm_amd` de l'hôte). Validé avec Virtum 1.4.0 dans une VM Debian 13 sur un hôte Ubuntu 24.04 sous KVM/libvirt (Proxmox, VMware et Hyper-V non testés) : VM, labs avec ports et provision, instantanés, dossiers partagés et `make smoke-lab`. La création d'une VM y prend environ 40 % de temps en plus que sur l'hôte nu (mesuré sur un portable : 16 s → 22 s pour une VM seule, 24 s → 34 s pour une VM de lab sans provision). Le réseau bridge n'a pas été testé dans ce montage. Ce montage ne rend pas Virtum multi-utilisateur : chaque VM a son propre Virtum, pour une seule personne. Pour un serveur commun avec une VM par personne, voir [SECURITY.md](./SECURITY.md).
 
@@ -263,7 +281,7 @@ Modèle de menace, garanties et limites : [SECURITY.md](./SECURITY.md). Pour sig
 
 ## Contribuer
 
-Les contributions sont bienvenues : voir [CONTRIBUTING.md](./CONTRIBUTING.md). `make check` lance le format, clippy, les tests et l'audit des dépendances ; `make smoke-lab` vérifie un vrai lab de bout en bout.
+Les contributions sont bienvenues : voir [CONTRIBUTING.fr.md](./CONTRIBUTING.fr.md). `make check` lance le format, clippy, les tests et l'audit des dépendances ; `make smoke-lab` vérifie un vrai lab de bout en bout.
 
 ## Licence
 

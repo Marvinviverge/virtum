@@ -1,41 +1,41 @@
-# Contribuer à Virtum
+# Contributing to Virtum
 
-**Français** | [English](./CONTRIBUTING.en.md)
+**English** | [Français](./CONTRIBUTING.fr.md)
 
-Merci de votre intérêt. Les rapports de bug, les idées et les correctifs sont bienvenus.
+Thank you for your interest. Bug reports, ideas and fixes are welcome. Exchanges follow the [code of conduct](./CODE_OF_CONDUCT.md).
 
-## Signaler un problème
+## Reporting a problem
 
-- **Bug ou idée** : ouvrez une issue avec la version (`virtum --version`), le système (`virtum doctor`), le Virtumfile minimal qui reproduit le problème et ce que vous attendiez.
-- **Faille de sécurité** : n'ouvrez pas d'issue publique. Suivez [SECURITY.md](./SECURITY.md) (security@virtum.dev).
+- **Bug or idea**: open an issue with the version (`virtum --version`), the system (`virtum doctor`), a minimal Virtumfile that reproduces the problem, and what you expected.
+- **Security vulnerability**: do not open a public issue. Follow [SECURITY.md](./SECURITY.md) (security@virtum.dev).
 
-## Proposer un changement
+## Proposing a change
 
-1. Pour un changement important, ouvrez d'abord une issue pour en discuter.
-2. Créez une branche depuis `develop` et faites des commits courts, avec un message qui dit ce qui change et pourquoi. La pull request vise `develop` ; `main` ne reçoit que les versions publiées, depuis `develop`.
-3. Vérifiez avant d'ouvrir la pull request :
+1. For a significant change, open an issue first to discuss it.
+2. Create a branch from `develop` and make small commits, with a message that says what changes and why. The pull request targets `develop`; `main` only receives released versions, from `develop`.
+3. Before opening the pull request, check:
 
    ```bash
-   make check        # format, clippy, tests, audit des dépendances
+   make check        # formatting, clippy, tests, dependency audit
    ```
 
-   Si vous touchez au réseau, aux partages ou au cycle de vie des VM, lancez aussi un vrai lab (`make smoke-lab`) et dites-le dans la pull request.
-4. Ajoutez un test pour tout correctif de bug ou de sécurité : une régression doit faire échouer un test.
+   If you touch networking, shares or the VM lifecycle, also run a real lab (`make smoke-lab`) and say so in the pull request.
+4. Add a test for every bug or security fix: a regression must make a test fail.
 
-La CI relance ces contrôles sur chaque pull request.
+CI runs these checks again on every pull request, builds the `.deb` package and the archive, and runs real VMs on Ubuntu 22.04 and 24.04 with the package of the pull request (`scripts/ci-integration.sh`). Other systems (Debian, Fedora, Arch, Ubuntu 26.04) are checked before each release.
 
-## Signature des commits (DCO)
+## Signing off commits (DCO)
 
-Chaque commit doit porter une ligne `Signed-off-by`, ajoutée par `git commit -s` :
+Every commit must carry a `Signed-off-by` line, added by `git commit -s`:
 
 ```
-Signed-off-by: Prénom Nom <adresse@exemple.org>
+Signed-off-by: First Last <address@example.org>
 ```
 
-Par cette ligne, vous certifiez le [Developer Certificate of Origin 1.1](https://developercertificate.org/) : vous avez le droit de soumettre ce code et vous acceptez qu'il soit distribué sous la licence du projet ([Apache-2.0](./LICENSE)). Une pull request dont un commit n'est pas signé ne peut pas être fusionnée.
+With this line you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): you have the right to submit this code and you agree that it is distributed under the project's license ([Apache-2.0](./LICENSE)). A pull request with an unsigned commit cannot be merged.
 
-L'adresse de la signature peut être l'adresse « noreply » de GitHub si vous ne souhaitez pas publier la vôtre.
+The sign-off address can be your GitHub "noreply" address if you do not want to publish your own.
 
-## Licence
+## License
 
-En contribuant, vous acceptez que votre contribution soit publiée sous licence Apache-2.0, comme le reste du projet.
+By contributing, you agree that your contribution is published under the Apache-2.0 license, like the rest of the project.
