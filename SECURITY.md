@@ -46,7 +46,42 @@ Ce que Virtum ne protège pas, et ce qu'il faut faire à la place :
 - **`--insecure-ssh`** désactive la vérification de la clé d'hôte. Réservé aux scripts de confiance.
 - **virtiofsd tourne toujours avec `--sandbox=none`**, avec ou sans `uidmap` : il n'est pas confiné au dossier partagé, et une faille de virtiofsd donnerait les droits de l'utilisateur. La lecture seule reste imposée (`--readonly` ou bubblewrap).
 - **socat antérieur à 1.8** (Debian 12, Ubuntu 22.04) : socat ne sait pas recevoir le port déjà ouvert par Virtum, il l'ouvre lui-même. Un autre compte local qui prendrait le port dans l'intervalle ne peut pas détourner la redirection (socat ne démarre pas et la commande échoue), mais peut l'empêcher. Avec socat ≥ 1.8, le port n'est jamais libre.
+- **Ubuntu 24.04 : pas de partage en lecture seule par défaut.** Son virtiofsd (1.10) n'a pas `--readonly`, et AppArmor y bloque bubblewrap. Virtum refuse alors les partages en lecture seule plutôt que de les monter en écriture. Voir la section suivante.
 - **Failles de QEMU, libvirt, virtiofsd, du noyau ou des images cloud** : hors de portée de Virtum. Tenez l'hôte et les images à jour (`virtum pull`).
+
+## Ubuntu 24.04 : partages en lecture seule et AppArmor
+
+Sur Ubuntu 24.04, virtiofsd (1.10) n'a pas l'option `--readonly`. Virtum impose alors la lecture seule en lançant virtiofsd sous bubblewrap, dans un espace de noms où le dossier partagé est monté en lecture seule. Mais Ubuntu 24.04 interdit les espaces de noms utilisateur aux programmes qui n'ont pas de profil AppArmor (`kernel.apparmor_restrict_unprivileged_userns = 1`) : bubblewrap échoue, et Virtum refuse les partages en lecture seule (`virtum doctor` le signale). Les partages `rw` fonctionnent.
+
+**Option : autoriser bubblewrap par un profil AppArmor.** Testé sur Ubuntu 24.04.5 avec Virtum 1.4.2 : la lecture seule est de nouveau imposée côté hôte.
+
+```bash
+sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+virtum doctor     # la ligne virtiofsd ne signale plus de limite
+```
+
+> **Avertissement.** Ce profil ne concerne pas que Virtum : **tout programme et tout compte** de la machine peut alors utiliser bubblewrap pour créer des espaces de noms utilisateur. Ubuntu les a restreints volontairement, parce que de nombreuses failles d'élévation de privilèges du noyau passent par eux. Ce profil rouvre cette surface d'attaque pour toute la machine. Ne l'installez que sur un poste dont vous êtes le seul utilisateur et que vous tenez à jour, pas sur un serveur partagé.
+
+Pour revenir en arrière :
+
+```bash
+sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap
+```
+
+Sans ce profil, deux alternatives qui ne touchent pas à la sécurité de l'hôte :
+
+- déclarer le partage en écriture (`./dossier:~/chemin:rw`), en sachant que la VM peut alors y écrire (voir Limites, partage `rw`) ;
+- utiliser un système dont virtiofsd a `--readonly` (1.11 ou plus récent) : Ubuntu 26.04, Debian 13, Fedora, Arch.
 
 ## Serveur commun : une VM par personne
 
