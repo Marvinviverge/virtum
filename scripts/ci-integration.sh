@@ -102,13 +102,33 @@ machines:
       - ./src:~/src
       - ./out:~/out:rw
 EOF
-if "$VIRTUM" doctor 2>&1 | grep -q "shared folders (\`mounts:\`) do not"; then
+doctor_out="$("$VIRTUM" doctor 2>&1)"
+check_rw_share() { # partage rw : la VM écrit, l'hôte lit
+  "$VIRTUM" up -f "$1"
+  m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
+  vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
+  [[ "$(cat "$(dirname "$1")/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  confirm "$VIRTUM" down -f "$1" --destroy --purge
+}
+if grep -q "shared folders (\`mounts:\`) do not" <<< "$doctor_out"; then
   # virtiofsd absent ou incompatible (Debian 12, Ubuntu 22.04), SELinux enforcing : refus attendu.
   if "$VIRTUM" up -f "$lab/Virtumfile" > "$WORK/up.log" 2>&1; then
     fail "dossiers partagés acceptés alors que doctor les dit indisponibles"
   fi
   grep -q "Shared folders (\`mounts:\`) unavailable" "$WORK/up.log" || { cat "$WORK/up.log"; fail "refus sans message clair"; }
   echo "dossiers partagés indisponibles sur cet hôte : refus clair, comme attendu"
+elif grep -q "read-only shares unavailable" <<< "$doctor_out"; then
+  # Lecture seule impossible (Ubuntu 24.04 : virtiofsd sans --readonly, bubblewrap bloqué) :
+  # refus clair avant toute création, puis un partage rw doit fonctionner.
+  if "$VIRTUM" up -f "$lab/Virtumfile" > "$WORK/up.log" 2>&1; then
+    fail "partage en lecture seule accepté alors que doctor le dit impossible"
+  fi
+  grep -q "Read-only volume 'src'" "$WORK/up.log" || { cat "$WORK/up.log"; fail "refus sans message clair"; }
+  if "$VIRTUM" ps -a | grep -q "ci-mnt"; then fail "VM créée malgré le refus"; fi
+  echo "lecture seule impossible sur cet hôte : refus clair ; essai d'un partage rw"
+  mkdir -p "$WORK/rw"
+  printf 'name: ci-rw\nmachines:\n  m:\n    os: debian-13\n    mounts:\n      - ./out:~/out:rw\n' > "$WORK/rw/Virtumfile"
+  check_rw_share "$WORK/rw/Virtumfile"
 else
   "$VIRTUM" up -f "$lab/Virtumfile"
   m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
