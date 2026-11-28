@@ -121,6 +121,33 @@ fn yaml_runcmd_block(entries: &[Vec<String>]) -> String {
     )
 }
 
+/// UID et GID à donner à l'utilisateur de la VM : ceux du compte qui lance Virtum.
+///
+/// virtiofsd transmet les UID et GID tels quels et tourne sous le compte de l'hôte. Si
+/// l'utilisateur de la VM n'a pas le même UID que le propriétaire des dossiers partagés
+/// (fermés aux autres comptes), la VM ne peut ni les lire ni y écrire ; s'il n'a pas le même
+/// groupe principal, virtiofsd ne peut pas créer ses fichiers (« Operation not permitted »).
+/// C'était le cas dès que le compte de l'hôte n'avait pas l'UID et le GID 1000 (comptes
+/// d'annuaire LDAP/AD, deuxième compte, CI). `None` pour root, les comptes système (UID
+/// < 1000), `nobody`, ou un groupe principal système (GID < 100, 65534) : l'image garde
+/// alors son choix par défaut.
+pub fn guest_ids_for_host(host_uid: u32, host_gid: u32) -> Option<(u32, u32)> {
+    let uid_ok = host_uid >= 1000 && host_uid != 65534 && host_uid < u32::MAX;
+    let gid_ok = host_gid >= 100 && host_gid != 65534 && host_gid < u32::MAX;
+    (uid_ok && gid_ok).then_some((host_uid, host_gid))
+}
+
+/// `bootcmd` qui crée le groupe et l'utilisateur avec les identifiants de l'hôte, avant le
+/// module `users` de cloud-init (qui trouve alors l'utilisateur et n'y ajoute que sudo et la
+/// clé SSH). Idempotent : `bootcmd` repasse à chaque démarrage. Valeurs numériques et nom
+/// validé ([`validate_cloud_init_user`]) : rien à échapper.
+fn guest_ids_bootcmd(user: &str, uid: u32, gid: u32) -> String {
+    format!(
+        "bootcmd:\n  - [ sh, -c, 'getent group {gid} >/dev/null || groupadd -g {gid} {user}; \
+         getent passwd {user} >/dev/null || useradd -m -u {uid} -g {gid} -s /bin/bash {user}' ]\n"
+    )
+}
+
 /// Writes `user-data` (cloud-config) with user, sudo and Virtum SSH public key.
 ///
 /// Si `grow_root` est vrai, cloud-init agrandit la partition racine au premier boot.
@@ -129,15 +156,24 @@ fn yaml_runcmd_block(entries: &[Vec<String>]) -> String {
 /// 25 à 40 s par VM, v0.9). Avec `grow_root`, il est installé après SSH (voir `vm.rs`).
 /// Les commandes `provision` ne sont pas injectées ici : exécutées via SSH après
 /// que la VM accepte les connexions (voir `ssh::run_provision_commands`).
+/// Utilisateur créé dans la VM : son nom et, si besoin, ses UID et GID
+/// (voir [`guest_ids_for_host`]).
+#[derive(Debug, Clone, Copy)]
+pub struct GuestUser<'a> {
+    pub name: &'a str,
+    pub ids: Option<(u32, u32)>,
+}
+
 pub fn write_user_data(
     instance_dir: &Path,
-    user: &str,
+    guest: GuestUser<'_>,
     public_key: &str,
     grow_root: bool,
     install_agent: bool,
     mounts: &[ResolvedMount],
     host_key: Option<&GuestHostKey>,
 ) -> Result<PathBuf> {
+    let user = guest.name;
     validate_cloud_init_user(user)?;
     if public_key.contains('\n') {
         bail!(tr!(
@@ -202,8 +238,12 @@ users:
     ssh_authorized_keys:
       - {public_key}
 ssh_pwauth: false
-{host_key_block}{path_profile}{package_block}{grow_block}{runcmd_block}"#,
+{ids_block}{host_key_block}{path_profile}{package_block}{grow_block}{runcmd_block}"#,
         path_profile = PATH_PROFILE_SNIPPET,
+        ids_block = guest
+            .ids
+            .map(|(uid, gid)| guest_ids_bootcmd(user, uid, gid))
+            .unwrap_or_default(),
     );
     crate::fsutil::write_atomic(&path, content.as_bytes(), 0o600)?;
     Ok(path)
@@ -284,6 +324,51 @@ pub fn build_cloud_init_iso(instance_dir: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_data_sets_the_guest_ids_when_given() {
+        let dir = std::env::temp_dir().join(format!("virtum-ci-uid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key = "ssh-ed25519 AAAAUser";
+        let with = GuestUser {
+            name: "virtum",
+            ids: Some((4242, 4300)),
+        };
+        write_user_data(&dir, with, key, false, false, &[], None).unwrap();
+        let content = fs::read_to_string(dir.join("user-data")).unwrap();
+        assert!(content.contains("groupadd -g 4300 virtum"), "{content}");
+        assert!(
+            content.contains("useradd -m -u 4242 -g 4300 -s /bin/bash virtum"),
+            "{content}"
+        );
+        // cloud-init exécute bootcmd avant le module users, quel que soit l'ordre des clés.
+        let without = GuestUser {
+            name: "virtum",
+            ids: None,
+        };
+        write_user_data(&dir, without, key, false, false, &[], None).unwrap();
+        let content = fs::read_to_string(dir.join("user-data")).unwrap();
+        assert!(!content.contains("bootcmd"), "{content}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_ids_follow_the_host_account() {
+        assert_eq!(guest_ids_for_host(1000, 1000), Some((1000, 1000)));
+        assert_eq!(guest_ids_for_host(1001, 1001), Some((1001, 1001)));
+        // Comptes d'annuaire : groupe principal « users » ou « domain users ».
+        assert_eq!(guest_ids_for_host(1_234_567, 100), Some((1_234_567, 100)));
+        assert_eq!(
+            guest_ids_for_host(1_234_567, 1_234_513),
+            Some((1_234_567, 1_234_513))
+        );
+        assert_eq!(guest_ids_for_host(0, 0), None); // root
+        assert_eq!(guest_ids_for_host(999, 999), None); // compte système
+        assert_eq!(guest_ids_for_host(65534, 65534), None); // nobody
+        assert_eq!(guest_ids_for_host(1000, 27), None); // groupe système
+        assert_eq!(guest_ids_for_host(u32::MAX, 1000), None);
+    }
     use std::fs;
 
     #[test]
@@ -293,7 +378,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey virtum";
-        write_user_data(&dir, "virtum", key, false, false, &[], None).unwrap();
+        write_user_data(
+            &dir,
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
+            key,
+            false,
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
         let content = fs::read_to_string(dir.join("user-data")).unwrap();
         assert!(content.starts_with("#cloud-config\n"));
         assert!(content.contains("  - name: virtum\n"));
@@ -305,7 +402,19 @@ mod tests {
         assert!(!content.contains("qemu-guest-agent"));
 
         // Carte bridge : l'agent sert à trouver l'IP, il est installé par cloud-init.
-        write_user_data(&dir, "virtum", key, false, true, &[], None).unwrap();
+        write_user_data(
+            &dir,
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
+            key,
+            false,
+            true,
+            &[],
+            None,
+        )
+        .unwrap();
         let content = fs::read_to_string(dir.join("user-data")).unwrap();
         assert!(content.contains("package_update: true"));
         assert!(content.contains("  - qemu-guest-agent"));
@@ -321,7 +430,10 @@ mod tests {
 
         write_user_data(
             &dir,
-            "virtum",
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
             "ssh-ed25519 AAAATEST virtum",
             true,
             true,
@@ -371,7 +483,10 @@ mod tests {
         }];
         write_user_data(
             &dir,
-            "virtum",
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
             "ssh-ed25519 AAAATEST virtum",
             false,
             false,
@@ -426,7 +541,10 @@ mod tests {
 
         write_user_data(
             &dir,
-            "virtum",
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
             "ssh-ed25519 AAAATEST virtum",
             false,
             false,
@@ -458,7 +576,10 @@ mod tests {
         };
         write_user_data(
             &dir,
-            "virtum",
+            GuestUser {
+                name: "virtum",
+                ids: None,
+            },
             "ssh-ed25519 AAAAUser virtum",
             false,
             false,
@@ -484,12 +605,15 @@ mod tests {
         };
         assert!(write_user_data(
             &dir,
-            "virtum",
+            GuestUser {
+                name: "virtum",
+                ids: None
+            },
             "ssh-ed25519 AAAAUser",
             false,
             false,
             &[],
-            Some(&bad)
+            Some(&bad),
         )
         .is_err());
         let _ = fs::remove_dir_all(&dir);

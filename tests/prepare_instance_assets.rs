@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use virtum::cloud_init::{build_cloud_init_iso, write_meta_data, write_user_data};
+use virtum::cloud_init::{build_cloud_init_iso, write_meta_data, write_user_data, GuestUser};
 use virtum::config;
 use virtum::disk::create_cow_disk;
 use virtum::images::{ensure_image, resolve_image};
@@ -26,7 +26,10 @@ async fn prepare_instance_assets_without_base_image_download() {
     let host_key = generate_guest_host_key(&instance_dir).unwrap();
     write_user_data(
         &instance_dir,
-        "virtum",
+        GuestUser {
+            name: "virtum",
+            ids: Some((1234567, 100)),
+        },
         &pubkey,
         false,
         false,
@@ -34,6 +37,11 @@ async fn prepare_instance_assets_without_base_image_download() {
         Some(&host_key),
     )
     .unwrap();
+    let user_data = fs::read_to_string(instance_dir.join("user-data")).unwrap();
+    assert!(
+        user_data.contains("  - name: virtum\n    uid: 1234567\n"),
+        "{user_data}"
+    );
     pin_guest_host_key(&instance_dir, &host_key).unwrap();
     let known_hosts = fs::read_to_string(instance_dir.join("known_hosts")).unwrap();
     assert_eq!(known_hosts, format!("{vm_id} {}\n", host_key.public_key));

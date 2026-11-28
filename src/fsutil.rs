@@ -17,6 +17,11 @@ pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Groupe principal du processus (réel).
+pub fn current_gid() -> u32 {
+    unsafe { libc::getgid() }
+}
+
 /// Écrit `content` de façon atomique : fichier temporaire unique (`O_EXCL | O_NOFOLLOW`)
 /// dans le même répertoire, puis `rename`. Un lien symbolique existant à `path` est
 /// remplacé, jamais suivi.

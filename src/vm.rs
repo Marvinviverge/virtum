@@ -278,7 +278,13 @@ pub async fn launch_vm_inner(
     let host_key = crate::ssh::generate_guest_host_key(instance_dir)?;
     write_user_data(
         instance_dir,
-        &config.user,
+        crate::cloud_init::GuestUser {
+            name: &config.user,
+            ids: crate::cloud_init::guest_ids_for_host(
+                crate::fsutil::current_uid(),
+                crate::fsutil::current_gid(),
+            ),
+        },
         public_key,
         grow_root,
         install_agent,
