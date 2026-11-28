@@ -39,7 +39,7 @@ async fn prepare_instance_assets_without_base_image_download() {
     .unwrap();
     let user_data = fs::read_to_string(instance_dir.join("user-data")).unwrap();
     assert!(
-        user_data.contains("  - name: virtum\n    uid: 1234567\n"),
+        user_data.contains("useradd -m -u 1234567 -g 100 -s /bin/bash virtum"),
         "{user_data}"
     );
     pin_guest_host_key(&instance_dir, &host_key).unwrap();
