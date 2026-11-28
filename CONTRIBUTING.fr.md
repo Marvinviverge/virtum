@@ -22,7 +22,7 @@ Merci de votre intérêt. Les rapports de bug, les idées et les correctifs sont
    Si vous touchez au réseau, aux partages ou au cycle de vie des VM, lancez aussi un vrai lab (`make smoke-lab`) et dites-le dans la pull request.
 4. Ajoutez un test pour tout correctif de bug ou de sécurité : une régression doit faire échouer un test.
 
-La CI relance ces contrôles sur chaque pull request.
+La CI relance ces contrôles sur chaque pull request, construit le paquet `.deb` et l'archive, et lance de vraies VM sur Ubuntu 22.04 et 24.04 avec le paquet de la pull request (`scripts/ci-integration.sh`). Les autres systèmes (Debian, Fedora, Arch, Ubuntu 26.04) sont vérifiés avant chaque version.
 
 ## Signature des commits (DCO)
 
