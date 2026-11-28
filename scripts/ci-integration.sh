@@ -86,6 +86,10 @@ confirm "$VIRTUM" down -f "$ROOT/examples/Virtumfile" --destroy
 end
 
 step "Dossiers partagés"
+# Diagnostic : la lecture seule passe par bubblewrap quand virtiofsd n'a pas --readonly.
+echo "virtiofsd : $(/usr/libexec/virtiofsd --version 2>&1 | head -1 || echo absent)"
+echo "apparmor_restrict_unprivileged_userns = $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo -)"
+if bwrap --ro-bind / / true 2> "$WORK/bwrap.err"; then echo "bubblewrap : OK"; else echo "bubblewrap : ÉCHEC — $(cat "$WORK/bwrap.err")"; fi
 lab="$WORK/mnt"
 mkdir -p "$lab/src"
 echo depuis-hote > "$lab/src/hello.txt"

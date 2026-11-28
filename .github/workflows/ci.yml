@@ -199,3 +199,4 @@ jobs:
         run: |
           sudo virsh -c qemu:///system list --all || true
           sudo tail -n 50 /var/log/libvirt/qemu/*.log || true
+          sudo dmesg | grep -iE 'apparmor="DENIED"|bwrap|virtiofsd' | tail -n 20 || true
