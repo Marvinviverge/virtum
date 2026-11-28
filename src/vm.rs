@@ -246,7 +246,10 @@ pub async fn launch_vm_inner(
 ) -> Result<()> {
     // Partages demandés mais virtiofsd inutilisable : refus net avant de créer quoi que ce soit.
     if !config.resolved_mounts.is_empty() {
-        mounts::ensure_virtiofsd_usable()?;
+        let virtiofsd = mounts::ensure_virtiofsd_usable()?;
+        if let Some(ro) = config.resolved_mounts.iter().find(|m| m.read_only) {
+            mounts::ensure_read_only_possible(&virtiofsd, &ro.name)?;
+        }
     }
     prepare_new_instance_dir(instance_dir)?;
 

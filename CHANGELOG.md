@@ -7,6 +7,7 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 ### Corrections
 
 - **Ubuntu 22.04 et QEMU antérieur à 7.2** : aucune VM ne démarrait (« does not support machine type 'pc-q35-7.2' »). Les nouvelles VM demandent `q35`, que libvirt remplace par la version la plus récente que connaît le QEMU installé. Une VM existante garde son type de machine, même après `virtum apply`.
+- **Ubuntu 24.04 : partages en lecture seule** : son virtiofsd (1.10) n'a pas `--readonly`, et Virtum impose alors la lecture seule avec bubblewrap ; or Ubuntu 24.04 restreint les espaces de noms utilisateur (AppArmor), ce qui bloque bubblewrap dans une session normale. Le partage échouait après 5 s (« Timed out waiting for the virtiofsd socket »). Virtum essaie désormais réellement bubblewrap : si la lecture seule ne peut pas être imposée, `virtum doctor` le signale et le partage est refusé avant toute création, avec un message clair. Les partages `rw` fonctionnent. Les autres systèmes validés ont un virtiofsd avec `--readonly` et ne sont pas concernés.
 - **Dossiers partagés : virtiofsd qui ne démarre pas** : le message renvoyait vers le journal de virtiofsd, que Virtum supprime aussitôt en nettoyant la VM ratée. Les dernières lignes de ce journal sont désormais recopiées dans le message d'erreur.
 
 ### Plateformes

@@ -738,7 +738,43 @@ pub fn read_only_backend(virtiofsd: &Path) -> Option<ReadOnlyBackend> {
     if virtiofsd_supports_readonly(virtiofsd) {
         return Some(ReadOnlyBackend::Native);
     }
-    resolve_bwrap_path().map(ReadOnlyBackend::Bwrap)
+    resolve_bwrap_path()
+        .filter(|bwrap| bwrap_usable(bwrap))
+        .map(ReadOnlyBackend::Bwrap)
+}
+
+/// bubblewrap peut-il créer son espace de noms ? Sur Ubuntu 24.04, AppArmor restreint les
+/// espaces de noms utilisateur (`kernel.apparmor_restrict_unprivileged_userns = 1`) :
+/// bwrap échoue (« setting up uid map: Permission denied ») et virtiofsd ne démarre jamais.
+/// Essai réel, avec les mêmes options de montage que pour virtiofsd.
+fn bwrap_usable(bwrap: &Path) -> bool {
+    Command::new(bwrap)
+        .args(["--dev-bind", "/", "/", "--ro-bind", "/", "/", "--", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Refus avant toute création si un partage en lecture seule ne peut pas l'être.
+pub fn ensure_read_only_possible(virtiofsd: &Path, mount_name: &str) -> Result<()> {
+    read_only_backend(virtiofsd)
+        .map(|_| ())
+        .with_context(|| read_only_unavailable(mount_name))
+}
+
+fn read_only_unavailable(mount_name: &str) -> String {
+    tr!(
+        fr: "Volume '{mount_name}' en lecture seule : ce virtiofsd n'a pas `--readonly` et \
+         bubblewrap est absent ou bloqué (sur Ubuntu 24.04, AppArmor restreint les espaces de \
+         noms utilisateur). Installez bubblewrap s'il manque, ou déclarez le partage en \
+         écriture (`./dossier:~/chemin:rw`) : la VM pourra alors y écrire.",
+        en: "Read-only volume '{mount_name}': this virtiofsd has no `--readonly` and \
+         bubblewrap is missing or blocked (on Ubuntu 24.04, AppArmor restricts user \
+         namespaces). Install bubblewrap if it is missing, or declare the share writable \
+         (`./folder:~/path:rw`): the VM will then be able to write to it."
+    )
 }
 
 fn start_virtiofsd(
@@ -784,16 +820,7 @@ fn start_virtiofsd(
     // la VM ne protège rien). virtiofsd ≥ 1.11 a `--readonly` ; sinon il tourne sous
     // bubblewrap, dans un espace de noms où le dossier partagé est monté en lecture seule.
     let backend = if read_only {
-        Some(read_only_backend(&virtiofsd).with_context(|| {
-            tr!(
-                fr: "Volume '{mount_name}' en lecture seule : ce virtiofsd n'a pas `--readonly` et \
-                 bubblewrap est absent. Installez-le (sudo apt install bubblewrap) ou déclarez \
-                 le partage `rw: true`.",
-                en: "Read-only volume '{mount_name}': this virtiofsd has no `--readonly` and \
-                 bubblewrap is missing. Install it (sudo apt install bubblewrap) or declare \
-                 the share `rw: true`."
-            )
-        })?)
+        Some(read_only_backend(&virtiofsd).with_context(|| read_only_unavailable(mount_name))?)
     } else {
         None
     };

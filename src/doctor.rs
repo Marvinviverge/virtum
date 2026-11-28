@@ -198,11 +198,12 @@ fn check_virtiofsd() -> CheckResult {
                     ok: true,
                     detail: tr!(
                         fr: "partages en lecture seule impossibles : ce virtiofsd n'a pas \
-                             --readonly et bubblewrap est absent (sudo apt install bubblewrap). \
-                             Seuls les partages `rw` fonctionnent.",
+                             --readonly et bubblewrap est absent ou bloqué (sur Ubuntu 24.04, \
+                             AppArmor restreint les espaces de noms utilisateur). Seuls les \
+                             partages `rw` fonctionnent.",
                         en: "read-only shares unavailable: this virtiofsd has no \
-                             --readonly and bubblewrap is missing (sudo apt install bubblewrap). \
-                             Only `rw` shares work."
+                             --readonly and bubblewrap is missing or blocked (on Ubuntu 24.04, \
+                             AppArmor restricts user namespaces). Only `rw` shares work."
                     ),
                 };
             }
