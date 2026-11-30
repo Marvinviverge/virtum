@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::config::{self, VirtumPaths};
 use crate::disk::{format_virtual_size_label, image_virtual_size_bytes};
-use crate::libvirt::{domain_exists, domain_state};
+use crate::hypervisor;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::port_forward;
 use crate::tr;
@@ -67,8 +67,14 @@ async fn ps_async(all: bool) -> Result<()> {
 
     print_table(&rows);
     if !all {
+        let hv = hypervisor::current();
         if let Some(hint) = stopped_lab_hint(&metadata.instances, |id| {
-            domain_exists(id) && !is_active_live(&domain_state(id).unwrap_or_default())
+            hv.exists(id)
+                && !is_active_live(
+                    &hv.state(id)
+                        .map(|s| s.label().to_string())
+                        .unwrap_or_default(),
+                )
         }) {
             eprintln!("{hint}");
         }
@@ -111,8 +117,12 @@ fn stopped_lab_hint(instances: &[Instance], is_stopped: impl Fn(&str) -> bool) -
 }
 
 fn live_status(vm_id: &str, metadata_status: InstanceStatus) -> String {
-    if domain_exists(vm_id) {
-        return domain_state(vm_id).unwrap_or_else(|_| "unknown".to_string());
+    let hv = hypervisor::current();
+    if hv.exists(vm_id) {
+        return hv
+            .state(vm_id)
+            .map(|s| s.label().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
     }
     match metadata_status {
         InstanceStatus::Running => "running".to_string(),
@@ -224,6 +234,20 @@ mod tests {
         assert!(!hint.contains("solo"), "VM hors lab ignorée");
         assert!(hint.contains("virtum up"));
         assert!(stopped_lab_hint(&instances, |_| false).is_none());
+    }
+
+    #[test]
+    fn live_status_reads_the_hypervisor() {
+        use crate::hypervisor::fake::{FakeHypervisor, FakeVm};
+        use crate::hypervisor::VmState;
+        let hv = FakeHypervisor::install();
+        hv.add_vm("vm-1", FakeVm::new(VmState::Paused));
+        hv.add_vm("vm-2", FakeVm::new(VmState::Other("crashed".into())));
+        assert_eq!(live_status("vm-1", InstanceStatus::Running), "paused");
+        assert_eq!(live_status("vm-2", InstanceStatus::Running), "crashed");
+        // VM inconnue du moteur : état tiré de metadata.json, comme avant.
+        assert_eq!(live_status("vm-3", InstanceStatus::Stopped), "shut off");
+        assert_eq!(live_status("vm-3", InstanceStatus::Running), "running");
     }
 
     #[test]

@@ -6,9 +6,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{self, VirtumPaths};
 use crate::firewall;
+use crate::hypervisor;
 use crate::images::resolve_image;
 use crate::lab_network;
-use crate::libvirt::{domain_exists, domain_is_active, domain_state};
 use crate::metadata::{self, InstanceStatus};
 use crate::port_forward::{self, PortBind, PortForward};
 use crate::tr;
@@ -145,7 +145,7 @@ async fn plan_async(file: Option<PathBuf>) -> Result<()> {
             continue;
         }
         let vm_id = lab_vm_id(&lab.name, machine_name);
-        if domain_exists(&vm_id) {
+        if hypervisor::current().exists(&vm_id) {
             warnings.push(tr!(
                 fr: "Domaine orphelin '{vm_id}' (machine '{machine_name}') : \
                      `virtum up` le nettoiera avant création.",
@@ -198,9 +198,12 @@ async fn plan_async(file: Option<PathBuf>) -> Result<()> {
                 }
                 if !updates.is_empty() {
                     MachineAction::Update
-                } else if domain_exists(&vm_id) {
-                    // Lecture seule : statut réel libvirt, sans réécrire metadata.json.
-                    let active = domain_state(&vm_id).ok().map(|s| domain_is_active(&s));
+                } else if hypervisor::current().exists(&vm_id) {
+                    // Lecture seule : statut réel de la VM, sans réécrire metadata.json.
+                    let active = hypervisor::current()
+                        .state(&vm_id)
+                        .ok()
+                        .map(|s| s.is_active());
                     if metadata::reconcile_status(inst.status, active) == InstanceStatus::Running {
                         MachineAction::Unchanged
                     } else {

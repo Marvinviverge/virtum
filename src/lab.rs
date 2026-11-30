@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 
 use crate::config::{self, VirtumPaths};
+use crate::hypervisor;
 use crate::images::{ensure_image, resolve_image};
 use crate::lab_network;
-use crate::libvirt::domain_exists;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::mounts;
 use crate::parallel::{JobReport, JobStatus};
@@ -130,7 +130,7 @@ async fn up_async(
         }
         let instance_dir = paths.instances.join(&vm_id);
         let orphan_instance = instance_dir.join("disk.qcow2").is_file();
-        let domain = domain_exists(&vm_id);
+        let domain = hypervisor::current().exists(&vm_id);
         if domain && !crate::ownership::domain_is_ours_for_instance(&vm_id, &instance_dir) {
             // Domaine absent de notre metadata qui n'est pas à cet état Virtum (même nom de
             // lab chez un autre utilisateur du même libvirt) : refus, même avec un disque
@@ -876,14 +876,14 @@ async fn resume_lab_machine(
             restart.map_or(unmanaged.as_str(), |r| r.label())
         );
         // `restart` retiré du Virtumfile : on désactive l'autostart que Virtum avait posé.
-        if restart.is_none() && domain_exists(vm_id) {
-            crate::libvirt::set_domain_autostart(vm_id, false)?;
+        if restart.is_none() && hypervisor::current().exists(vm_id) {
+            hypervisor::current().set_autostart(vm_id, false)?;
         }
         existing.restart = restart;
         metadata::upsert_instance(&paths.metadata, existing.clone()).await?;
     }
 
-    if domain_exists(vm_id) {
+    if hypervisor::current().exists(vm_id) {
         let live = vm::refresh_instance_status(&paths.metadata, existing.clone()).await?;
         if live.status == InstanceStatus::Running {
             vm::sync_autostart(&existing, true)?;
