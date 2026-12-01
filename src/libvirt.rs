@@ -11,9 +11,6 @@ use crate::tr;
 /// Réseau NAT libvirt v0.1 (typiquement 192.168.122.0/24).
 pub const LIBVIRT_DEFAULT_NETWORK: &str = "default";
 
-/// Ancienne IP SLIRP (instances créées avant le réseau `default`).
-pub const SLIRP_GUEST_IPV4: &str = "10.0.2.15";
-
 /// Libvirt utilisé par Virtum : toujours le libvirt système. Sans `-c`, virsh suit
 /// `LIBVIRT_DEFAULT_URI`, que seul Ubuntu pose (et seulement dans un shell de connexion) ;
 /// ailleurs (Debian, cron, `ssh hôte virtum …`) il se connecterait à `qemu:///session`.

@@ -576,9 +576,10 @@ fn print_header(path: &Path, lab: &Virtumfile, paths: &VirtumPaths) {
 fn print_lab_network(lab: &Virtumfile, has_vms: bool, errors: &mut Vec<String>) -> Result<()> {
     let net_name = lab_network::lab_network_name(&lab.name)?;
     let subnet = lab_network::lab_subnet(lab);
-    let defined = lab_network::lab_network_is_defined(&net_name)?;
+    let hv = hypervisor::current();
+    let defined = hv.network_defined(&net_name)?;
     let active = if defined {
-        lab_network::lab_network_is_active(&net_name)?
+        hv.network_active(&net_name)?
     } else {
         false
     };
@@ -592,7 +593,7 @@ fn print_lab_network(lab: &Virtumfile, has_vms: bool, errors: &mut Vec<String>) 
     } else {
         tr!(fr: "à créer au up", en: "to be created on up")
     };
-    if let Some((addr, len)) = lab_network::defined_subnet(&net_name)? {
+    if let Some((addr, len)) = hv.network_subnet(&net_name)? {
         if !(len == 24 && subnet.contains(addr)) {
             if has_vms {
                 errors.push(tr!(
@@ -611,7 +612,7 @@ fn print_lab_network(lab: &Virtumfile, has_vms: bool, errors: &mut Vec<String>) 
             }
         }
     }
-    errors.extend(lab_network::subnet_conflicts(lab)?);
+    errors.extend(hv.subnet_conflicts(lab)?);
     let origin = if lab.subnet.is_some() {
         tr!(fr: "déclaré", en: "declared")
     } else {
@@ -776,6 +777,38 @@ use crate::command::command_exists;
 
 #[cfg(test)]
 mod tests {
+    /// État du réseau du lab lu dans le moteur : sous-réseau changé alors que des VM
+    /// existent → erreur ; sans VM → recréé au `up`, sans erreur.
+    #[test]
+    fn lab_network_subnet_change_reads_the_hypervisor() {
+        use crate::hypervisor::fake::FakeHypervisor;
+        let lab = crate::virtumfile::load_from_str(
+            "name: lab\nsubnet: 10.42.0.0/24\nmachines:\n  web:\n    os: debian-13\n",
+        )
+        .unwrap();
+        let hv = FakeHypervisor::install();
+        let mut errors = Vec::new();
+        print_lab_network(&lab, true, &mut errors).unwrap();
+        assert!(errors.is_empty(), "réseau à créer : {errors:?}");
+
+        crate::hypervisor::current()
+            .ensure_lab_network(
+                "lab",
+                lab_network::LabSubnet::parse("10.43.0.0/24").unwrap(),
+                true,
+            )
+            .unwrap();
+        print_lab_network(&lab, false, &mut errors).unwrap();
+        assert!(errors.is_empty(), "sans VM : {errors:?}");
+        print_lab_network(&lab, true, &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("10.43.0.1/24"), "{errors:?}");
+        assert!(hv
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("ensure_lab_network")));
+    }
+
     use super::*;
 
     #[test]

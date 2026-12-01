@@ -7,9 +7,12 @@
 //! parle ni de XML, ni de `virsh`, ni de qcow2.
 //!
 //! La migration se fait par étapes : ce module couvre pour l'instant l'état des VM, leur
-//! arrêt brutal et leur suppression, le démarrage au boot et les ressources (RAM, vCPU).
+//! démarrage, leur arrêt et leur suppression, leur appartenance à cet état Virtum, le
+//! démarrage au boot, les ressources (RAM, vCPU), le réseau des labs, les baux et
+//! réservations DHCP et la recherche de l'adresse IP d'une VM.
 //! `tests/hypervisor_boundary.rs` liste ce qui appelle encore libvirt directement.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use anyhow::Result;
@@ -17,7 +20,8 @@ use anyhow::Result;
 #[cfg(test)]
 pub(crate) mod fake;
 mod libvirt;
-#[cfg(not(target_os = "linux"))]
+// Compilé aussi pour les tests : il reste vérifié sur Linux.
+#[cfg(any(test, not(target_os = "linux")))]
 mod unsupported;
 
 /// État d'une VM, tel que l'affiche `virtum ps`.
@@ -88,6 +92,15 @@ pub(crate) struct NetworkArgs<'a> {
     pub bridge_interface: Option<&'a str>,
 }
 
+/// Où chercher l'adresse IP d'une VM.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IpLookup<'a> {
+    /// Carte sur un réseau virtuel (réseau d'un lab ou réseau par défaut).
+    Network { name: &'a str },
+    /// Carte sur le réseau local de l'hôte.
+    Bridge { host_interface: &'a str },
+}
+
 /// Contrat d'un moteur de VM.
 ///
 /// Toutes les opérations sont appelables depuis des invocations successives de la CLI :
@@ -102,6 +115,13 @@ pub(crate) trait Hypervisor: Sync {
     fn is_active(&self, vm_id: &str) -> bool {
         self.exists(vm_id) && self.state(vm_id).is_ok_and(|state| state.is_active())
     }
+
+    /// Démarre une VM définie et arrêtée.
+    fn start(&self, vm_id: &str) -> Result<()>;
+
+    /// Demande l'arrêt propre de la VM (ACPI) ; ne fait rien si elle est déjà arrêtée ou
+    /// n'existe pas.
+    fn shutdown(&self, vm_id: &str) -> Result<()>;
 
     /// Arrêt brutal. Réussit si la VM est déjà arrêtée ou n'existe plus.
     fn kill(&self, vm_id: &str) -> Result<()>;
@@ -127,6 +147,76 @@ pub(crate) trait Hypervisor: Sync {
         resources: Resources,
         network: NetworkArgs<'_>,
     ) -> Result<()>;
+
+    // --- Appartenance : le moteur peut être partagé avec un autre Virtum -------------
+
+    /// La VM appartient à cet état Virtum et à cette instance.
+    fn is_ours(&self, vm_id: &str, instance_dir: &Path) -> bool;
+
+    /// Refuse (erreur explicite) si la VM existe et n'appartient pas à cette instance.
+    fn ensure_ours(&self, vm_id: &str, instance_dir: &Path) -> Result<()>;
+
+    /// Identifiant de l'autre Virtum propriétaire de la VM, s'il est connu.
+    fn foreign_owner(&self, vm_id: &str) -> Option<String>;
+
+    // --- Réseau ---------------------------------------------------------------------
+
+    /// Réseau virtuel des VM hors lab (`virtum run`).
+    fn default_network(&self) -> &'static str;
+
+    /// Crée ou démarre le réseau isolé du lab ; renvoie son nom.
+    fn ensure_lab_network(
+        &self,
+        lab_name: &str,
+        subnet: crate::lab_network::LabSubnet,
+        can_recreate: bool,
+    ) -> Result<String>;
+
+    /// Supprime le réseau du lab (après ses VM). Réussit s'il n'existe pas.
+    fn remove_lab_network(&self, lab_name: &str) -> Result<()>;
+
+    fn network_defined(&self, network: &str) -> Result<bool>;
+
+    fn network_active(&self, network: &str) -> Result<bool>;
+
+    /// Sous-réseau d'un réseau déjà défini.
+    fn network_subnet(&self, network: &str) -> Result<Option<(Ipv4Addr, u8)>>;
+
+    /// Chevauchements du sous-réseau du lab avec les autres réseaux de l'hôte (messages
+    /// prêts à afficher), vide si aucun.
+    fn subnet_conflicts(&self, lab: &crate::virtumfile::Virtumfile) -> Result<Vec<String>>;
+
+    /// Baux DHCP en cours (vide si le réseau est absent ou inactif).
+    fn leases(&self, network: &str) -> Vec<crate::lab_network::DhcpLease>;
+
+    /// Réservations DHCP du réseau.
+    fn reservations(&self, network: &str) -> Result<Vec<crate::lab_network::DhcpHost>>;
+
+    /// Réserve `ip` pour `mac` (idempotent, remplace une réservation de la même MAC ou de
+    /// la même adresse).
+    fn reserve_ip(&self, network: &str, mac: &str, name: &str, ip: &str) -> Result<()>;
+
+    /// Retire les réservations d'une MAC ; renvoie leur nombre.
+    fn release_ips(&self, network: &str, mac: &str) -> Result<usize>;
+
+    /// MAC de la première carte de la VM (stable d'une redéfinition à l'autre).
+    fn nic_mac(&self, instance_dir: &Path, vm_id: &str) -> Option<String>;
+
+    // --- Adresse IP -----------------------------------------------------------------
+
+    /// Adresses candidates de la VM, dans l'ordre de confiance, calculées au fur et à
+    /// mesure (l'appelant s'arrête à la première utilisable).
+    fn ip_candidates<'a>(
+        &'a self,
+        vm_id: &'a str,
+        lookup: IpLookup<'a>,
+    ) -> Box<dyn Iterator<Item = String> + 'a>;
+
+    /// Adresse annoncée par l'agent invité, s'il répond.
+    fn guest_agent_ip(&self, vm_id: &str) -> Option<String>;
+
+    /// Pistes à afficher quand aucune adresse n'a été trouvée (lignes terminées par `\n`).
+    fn ip_troubleshooting(&self, vm_id: &str, lookup: IpLookup<'_>) -> String;
 }
 
 /// Moteur de VM de cet hôte.
@@ -151,6 +241,24 @@ fn platform() -> &'static dyn Hypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hors de Linux, chaque opération refuse avec un message clair, sans paniquer.
+    #[test]
+    fn unsupported_engine_refuses_clearly() {
+        let hv: &dyn Hypervisor = &unsupported::Unsupported;
+        assert!(!hv.exists("vm-1"));
+        assert!(!hv.is_active("vm-1"));
+        let err = hv.start("vm-1").unwrap_err().to_string();
+        assert!(err.contains("Linux"), "{err}");
+        assert!(hv
+            .ensure_lab_network("lab", crate::lab_network::LabSubnet::hashed("lab"), true)
+            .is_err());
+        assert_eq!(
+            hv.ip_candidates("vm-1", IpLookup::Network { name: "default" })
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn state_labels_round_trip() {
