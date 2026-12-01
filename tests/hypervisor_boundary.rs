@@ -7,8 +7,10 @@
 //! - le lancement des outils du moteur (`"virsh"`, `"qemu-img"`, `"virtiofsd"`, `"bwrap"`,
 //!   `"socat"`, `"cloud-localds"`) ;
 //! - les fonctions de `lab_network` qui interrogent libvirt (réseau du lab, baux et
-//!   réservations DHCP). Ses fonctions pures (nom et sous-réseau du lab, contrôle des
-//!   adresses déclarées) restent communes.
+//!   réservations DHCP), celles de `mounts` qui pilotent virtiofsd et bubblewrap, et
+//!   celles de `port_forward` qui lancent socat. Leurs fonctions pures (nom et sous-réseau
+//!   du lab, adresses déclarées, validation des partages et des ports, commandes de
+//!   montage dans l'invité) restent communes.
 //!
 //! Les lignes de commentaire et le code de test (`#[cfg(test)]` en début de ligne, jusqu'à
 //! la fin du fichier) ne sont pas analysés.
@@ -38,16 +40,28 @@ const FORBIDDEN: &[&str] = &[
     "lab_network::remove_dhcp_reservations",
     "lab_network::used_networks",
     "lab_network::network_for_lab",
+    "mounts::ensure_virtiofs_servers",
+    "mounts::teardown_virtiofs",
+    "mounts::ensure_virtiofsd_usable",
+    "mounts::ensure_read_only_possible",
+    "mounts::resolve_virtiofsd_path",
+    "mounts::read_only_backend",
+    "mounts::selinux_enforcing",
+    "mounts::resolve_bwrap_path",
+    "port_forward::start_instance_proxies",
+    "port_forward::stop_instance_proxies",
 ];
 
 /// Dossier du moteur libvirt.
 const ENGINE_DIR: &str = "hypervisor/libvirt/";
 
 /// Code libvirt pas encore déplacé dans [`ENGINE_DIR`] ; il le rejoindra à la fin de la
-/// migration. `lab_network.rs` mêle encore le réseau libvirt du lab et des fonctions
-/// communes : il sera séparé à ce moment-là.
+/// migration. `lab_network.rs`, `mounts.rs` et `port_forward.rs` mêlent encore le moteur
+/// et des fonctions communes : ils seront séparés à ce moment-là.
 const ENGINE: &[&str] = &[
     "lab_network.rs",
+    "mounts.rs",
+    "port_forward.rs",
     "libvirt.rs",
     "libvirt_access.rs",
     "ownership.rs",
@@ -64,13 +78,11 @@ const TOLERATED: &[(&str, &str)] = &[
     ("doctor.rs", "crate::libvirt::"),
     ("doctor.rs", "crate::libvirt;"),
     ("doctor.rs", "crate::ownership"),
-    ("mounts.rs", "\"virtiofsd\""),
-    ("mounts.rs", "crate::libvirt_access"),
+    ("doctor.rs", "mounts::read_only_backend"),
+    ("doctor.rs", "mounts::resolve_virtiofsd_path"),
+    ("doctor.rs", "mounts::selinux_enforcing"),
     ("plan.rs", "\"cloud-localds\""),
     ("plan.rs", "\"socat\""),
-    ("port_forward.rs", "\"socat\""),
-    ("vm.rs", "crate::libvirt::"),
-    ("vm.rs", "crate::libvirt_access"),
 ];
 
 /// Fichiers `.rs` de `dir` et de ses sous-dossiers, triés.
