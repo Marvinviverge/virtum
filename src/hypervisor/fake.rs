@@ -1,4 +1,4 @@
-//! Faux moteur pour les tests : VM et réseaux en mémoire, sans libvirt.
+//! Faux moteur pour les tests : VM, réseaux et disques en mémoire, sans libvirt.
 //!
 //! [`FakeHypervisor::install`] le rend actif pour le fil d'exécution du test (les autres
 //! tests, qui tournent en parallèle, ne le voient pas) jusqu'à la fin de la portée.
@@ -11,8 +11,10 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Result};
 
-use super::{Hypervisor, IpLookup, NetworkArgs, Resources, VmState};
+use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
+use crate::disk::DiskSize;
 use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
+use crate::snapshot::{DiskInfo, DiskSnapshot};
 use crate::virtumfile::Virtumfile;
 
 thread_local! {
@@ -53,6 +55,15 @@ impl FakeVm {
     }
 }
 
+/// Disque en mémoire : taille virtuelle, image de base, instantanés (avec la taille du
+/// disque au moment de l'instantané).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FakeDisk {
+    pub size: u64,
+    pub base: Option<PathBuf>,
+    pub snapshots: Vec<(DiskSnapshot, u64)>,
+}
+
 /// Réseau défini : sous-réseau (adresse de l'hôte, préfixe) et état actif.
 type FakeNetwork = ((Ipv4Addr, u8), bool);
 
@@ -64,6 +75,7 @@ pub(crate) struct FakeHypervisor {
     networks: Mutex<BTreeMap<String, FakeNetwork>>,
     leases: Mutex<BTreeMap<String, Vec<DhcpLease>>>,
     hosts: Mutex<BTreeMap<String, Vec<DhcpHost>>>,
+    disks: Mutex<BTreeMap<PathBuf, FakeDisk>>,
     /// Opérations reçues, dans l'ordre (`"kill vm-1"`…), pour vérifier l'orchestration.
     calls: Mutex<Vec<String>>,
 }
@@ -123,6 +135,21 @@ impl FakeHypervisor {
             .get(network)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn add_disk(&self, path: &Path, disk: FakeDisk) {
+        self.disks.lock().unwrap().insert(path.to_path_buf(), disk);
+    }
+
+    pub(crate) fn disk(&self, path: &Path) -> Option<FakeDisk> {
+        self.disks.lock().unwrap().get(path).cloned()
+    }
+
+    fn with_disk<T>(&self, path: &Path, f: impl FnOnce(&mut FakeDisk) -> Result<T>) -> Result<T> {
+        match self.disks.lock().unwrap().get_mut(path) {
+            Some(disk) => f(disk),
+            None => bail!("fake: disque inconnu {}", path.display()), // i18n-ok : tests seulement
+        }
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -357,5 +384,102 @@ impl Hypervisor for FakeHypervisor {
 
     fn ip_troubleshooting(&self, vm_id: &str, _lookup: IpLookup<'_>) -> String {
         format!("- fake: {vm_id}\n") // i18n-ok : tests seulement
+    }
+
+    fn disk_size(&self, path: &Path) -> Result<u64> {
+        self.with_disk(path, |d| Ok(d.size))
+    }
+
+    fn create_disk(&self, base_image: &Path, disk: &Path, size: Option<&DiskSize>) -> Result<()> {
+        self.record(format!("create_disk {}", disk.display()));
+        let base_size = self.disk_size(base_image)?;
+        self.add_disk(
+            disk,
+            FakeDisk {
+                size: size.map_or(base_size, |s| s.bytes),
+                base: Some(base_image.to_path_buf()),
+                snapshots: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn resize_disk(&self, disk: &Path, size: &DiskSize) -> Result<bool> {
+        self.record(format!("resize_disk {} {}", disk.display(), size.bytes));
+        self.with_disk(disk, |d| {
+            if size.bytes < d.size {
+                bail!("fake: réduction refusée"); // i18n-ok : tests seulement
+            }
+            let grew = size.bytes > d.size;
+            d.size = size.bytes;
+            Ok(grew)
+        })
+    }
+
+    fn disk_base(&self, disk: &Path) -> Result<Option<PathBuf>> {
+        self.with_disk(disk, |d| Ok(d.base.clone()))
+    }
+
+    fn snapshot_info(&self, disk: &Path) -> Result<DiskInfo> {
+        self.with_disk(disk, |d| {
+            Ok(DiskInfo {
+                snapshots: d.snapshots.iter().map(|(s, _)| s.clone()).collect(),
+                actual_size: d.size,
+            })
+        })
+    }
+
+    fn snapshot_create(&self, disk: &Path, name: &str) -> Result<()> {
+        self.record(format!("snapshot_create {} {name}", disk.display()));
+        self.with_disk(disk, |d| {
+            let snapshot = DiskSnapshot {
+                name: name.to_string(),
+                date_sec: 1,
+            };
+            d.snapshots.push((snapshot, d.size));
+            Ok(())
+        })
+    }
+
+    fn snapshot_apply(&self, disk: &Path, name: &str) -> Result<()> {
+        self.record(format!("snapshot_apply {} {name}", disk.display()));
+        self.with_disk(disk, |d| {
+            let Some((_, size)) = d.snapshots.iter().find(|(s, _)| s.name == name) else {
+                bail!("fake: instantané inconnu {name}"); // i18n-ok : tests seulement
+            };
+            d.size = *size;
+            Ok(())
+        })
+    }
+
+    fn snapshot_delete(&self, disk: &Path, name: &str) -> Result<()> {
+        self.record(format!("snapshot_delete {} {name}", disk.display()));
+        self.with_disk(disk, |d| {
+            let before = d.snapshots.len();
+            d.snapshots.retain(|(s, _)| s.name != name);
+            if d.snapshots.len() == before {
+                bail!("fake: instantané inconnu {name}"); // i18n-ok : tests seulement
+            }
+            Ok(())
+        })
+    }
+
+    fn image_info(&self, path: &Path, _shared: bool) -> Result<ImageInfo> {
+        self.with_disk(path, |d| {
+            Ok(ImageInfo {
+                expected_format: true,
+                has_base_image: d.base.is_some(),
+            })
+        })
+    }
+
+    fn prepare_base_image(&self, path: &Path) -> Result<()> {
+        self.record(format!("prepare_base_image {}", path.display()));
+        Ok(())
+    }
+
+    fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf> {
+        self.record(format!("build_seed {}", instance_dir.display()));
+        Ok(instance_dir.join("cloud-init.iso"))
     }
 }

@@ -9,11 +9,12 @@
 //! La migration se fait par étapes : ce module couvre pour l'instant l'état des VM, leur
 //! démarrage, leur arrêt et leur suppression, leur appartenance à cet état Virtum, le
 //! démarrage au boot, les ressources (RAM, vCPU), le réseau des labs, les baux et
-//! réservations DHCP et la recherche de l'adresse IP d'une VM.
+//! réservations DHCP, la recherche de l'adresse IP d'une VM, les disques, les instantanés,
+//! les images de base et le disque d'amorçage cloud-init.
 //! `tests/hypervisor_boundary.rs` liste ce qui appelle encore libvirt directement.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -99,6 +100,15 @@ pub(crate) enum IpLookup<'a> {
     Network { name: &'a str },
     /// Carte sur le réseau local de l'hôte.
     Bridge { host_interface: &'a str },
+}
+
+/// Image téléchargée ou en cache, telle que la voit le moteur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageInfo {
+    /// Format attendu par le moteur (qcow2 pour libvirt).
+    pub expected_format: bool,
+    /// L'image dépend d'une autre image (refusée comme image de base).
+    pub has_base_image: bool,
 }
 
 /// Contrat d'un moteur de VM.
@@ -217,6 +227,47 @@ pub(crate) trait Hypervisor: Sync {
 
     /// Pistes à afficher quand aucune adresse n'a été trouvée (lignes terminées par `\n`).
     fn ip_troubleshooting(&self, vm_id: &str, lookup: IpLookup<'_>) -> String;
+
+    // --- Disques et instantanés -----------------------------------------------------
+
+    /// Taille virtuelle d'un disque ou d'une image (lisible VM allumée).
+    fn disk_size(&self, path: &Path) -> Result<u64>;
+
+    /// Crée le disque d'une VM à partir de l'image de base, à la taille demandée.
+    fn create_disk(
+        &self,
+        base_image: &Path,
+        disk: &Path,
+        size: Option<&crate::disk::DiskSize>,
+    ) -> Result<()>;
+
+    /// Agrandit le disque (VM arrêtée) ; `true` si la partition invitée doit être étendue.
+    fn resize_disk(&self, disk: &Path, size: &crate::disk::DiskSize) -> Result<bool>;
+
+    /// Image de base dont dépend le disque (`None` si le disque est autonome).
+    fn disk_base(&self, disk: &Path) -> Result<Option<PathBuf>>;
+
+    /// Instantanés Virtum du disque et place occupée (lecture seule, VM allumée possible).
+    fn snapshot_info(&self, disk: &Path) -> Result<crate::snapshot::DiskInfo>;
+
+    /// Les trois opérations suivantes demandent une VM arrêtée (garanti par l'appelant).
+    fn snapshot_create(&self, disk: &Path, name: &str) -> Result<()>;
+
+    fn snapshot_apply(&self, disk: &Path, name: &str) -> Result<()>;
+
+    fn snapshot_delete(&self, disk: &Path, name: &str) -> Result<()>;
+
+    // --- Images et disque d'amorçage ------------------------------------------------
+
+    /// Format d'une image ; `shared` : lecture possible pendant qu'une VM l'utilise.
+    fn image_info(&self, path: &Path, shared: bool) -> Result<ImageInfo>;
+
+    /// Rend l'image de base utilisable par le moteur (droits d'accès).
+    fn prepare_base_image(&self, path: &Path) -> Result<()>;
+
+    /// Construit le disque d'amorçage cloud-init à partir de `user-data` et `meta-data`
+    /// du dossier d'instance ; renvoie son chemin.
+    fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf>;
 }
 
 /// Moteur de VM de cet hôte.

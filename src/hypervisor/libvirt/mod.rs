@@ -4,14 +4,18 @@
 //! dossier à la fin de la migration.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::{Hypervisor, IpLookup, NetworkArgs, Resources, VmState};
+use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
+use crate::disk::DiskSize;
 use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
+use crate::snapshot::DiskInfo;
 use crate::virtumfile::Virtumfile;
 use crate::{libvirt, ownership, tr};
+
+mod disk;
 
 pub(crate) struct Libvirt;
 
@@ -170,6 +174,50 @@ impl Hypervisor for Libvirt {
                  - Check `virsh domifaddr {vm_id}` and `ip neigh` after ~2 min (cloud-init)\n"
             ),
         }
+    }
+
+    fn disk_size(&self, path: &Path) -> Result<u64> {
+        disk::image_virtual_size_bytes(path)
+    }
+
+    fn create_disk(&self, base_image: &Path, disk: &Path, size: Option<&DiskSize>) -> Result<()> {
+        disk::create_cow_disk(base_image, disk, size)
+    }
+
+    fn resize_disk(&self, disk: &Path, size: &DiskSize) -> Result<bool> {
+        disk::resize_cow_disk(disk, size)
+    }
+
+    fn disk_base(&self, disk: &Path) -> Result<Option<PathBuf>> {
+        disk::backing_file(disk)
+    }
+
+    fn snapshot_info(&self, disk: &Path) -> Result<DiskInfo> {
+        disk::disk_info(disk)
+    }
+
+    fn snapshot_create(&self, disk: &Path, name: &str) -> Result<()> {
+        disk::create_disk_snapshot(disk, name)
+    }
+
+    fn snapshot_apply(&self, disk: &Path, name: &str) -> Result<()> {
+        disk::apply_disk_snapshot(disk, name)
+    }
+
+    fn snapshot_delete(&self, disk: &Path, name: &str) -> Result<()> {
+        disk::delete_disk_snapshot(disk, name)
+    }
+
+    fn image_info(&self, path: &Path, shared: bool) -> Result<ImageInfo> {
+        disk::image_info(path, shared)
+    }
+
+    fn prepare_base_image(&self, path: &Path) -> Result<()> {
+        crate::libvirt_access::set_image_file_for_libvirt(path)
+    }
+
+    fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf> {
+        disk::build_cloud_init_iso(instance_dir)
     }
 }
 

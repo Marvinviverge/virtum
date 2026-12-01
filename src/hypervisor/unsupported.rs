@@ -2,11 +2,11 @@
 //! opération refuse avec un message clair.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use super::{Hypervisor, IpLookup, NetworkArgs, Resources, VmState};
+use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
 use crate::lab_network::{DhcpHost, DhcpLease, LabSubnet};
 use crate::tr;
 use crate::virtumfile::Virtumfile;
@@ -146,5 +146,54 @@ impl Hypervisor for Unsupported {
 
     fn ip_troubleshooting(&self, _vm_id: &str, _lookup: IpLookup<'_>) -> String {
         String::new()
+    }
+
+    fn disk_size(&self, _path: &Path) -> Result<u64> {
+        refuse()
+    }
+
+    fn create_disk(
+        &self,
+        _base_image: &Path,
+        _disk: &Path,
+        _size: Option<&crate::disk::DiskSize>,
+    ) -> Result<()> {
+        refuse()
+    }
+
+    fn resize_disk(&self, _disk: &Path, _size: &crate::disk::DiskSize) -> Result<bool> {
+        refuse()
+    }
+
+    fn disk_base(&self, _disk: &Path) -> Result<Option<PathBuf>> {
+        refuse()
+    }
+
+    fn snapshot_info(&self, _disk: &Path) -> Result<crate::snapshot::DiskInfo> {
+        refuse()
+    }
+
+    fn snapshot_create(&self, _disk: &Path, _name: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn snapshot_apply(&self, _disk: &Path, _name: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn snapshot_delete(&self, _disk: &Path, _name: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn image_info(&self, _path: &Path, _shared: bool) -> Result<ImageInfo> {
+        refuse()
+    }
+
+    fn prepare_base_image(&self, _path: &Path) -> Result<()> {
+        refuse()
+    }
+
+    fn build_seed(&self, _instance_dir: &Path) -> Result<PathBuf> {
+        refuse()
     }
 }

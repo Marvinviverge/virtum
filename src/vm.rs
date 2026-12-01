@@ -10,12 +10,9 @@ use uuid::Uuid;
 
 use crate::bridge_network;
 use crate::cli::{RunArgs, RunNetworkMode};
-use crate::cloud_init::{build_cloud_init_iso, write_meta_data, write_user_data};
+use crate::cloud_init::{write_meta_data, write_user_data};
 use crate::config::{self, VirtumPaths};
-use crate::disk::{
-    create_cow_disk, format_virtual_size_label, image_virtual_size_bytes, parse_disk_size,
-    plan_disk_size,
-};
+use crate::disk::{format_virtual_size_label, parse_disk_size, plan_disk_size};
 use crate::hypervisor::{self, IpLookup, VmState};
 use crate::images::{ensure_image, resolve_image};
 use crate::lab_network;
@@ -262,10 +259,10 @@ pub async fn launch_vm_inner(
     let grow_root = if let Some(ref size_str) = config.disk_size {
         let size = parse_disk_size(size_str)?;
         let grow = plan_disk_size(&base_image, &size)?;
-        create_cow_disk(&base_image, &disk_path, Some(&size))?;
+        hypervisor::current().create_disk(&base_image, &disk_path, Some(&size))?;
         grow
     } else {
-        create_cow_disk(&base_image, &disk_path, None)?;
+        hypervisor::current().create_disk(&base_image, &disk_path, None)?;
         false
     };
 
@@ -298,11 +295,11 @@ pub async fn launch_vm_inner(
     let disk_size_label = if let Some(ref size_str) = config.disk_size {
         size_str.clone()
     } else {
-        format_virtual_size_label(image_virtual_size_bytes(&disk_path)?)
+        format_virtual_size_label(hypervisor::current().disk_size(&disk_path)?)
     };
 
     write_meta_data(instance_dir, vm_id, hostname)?;
-    build_cloud_init_iso(instance_dir)?;
+    hypervisor::current().build_seed(instance_dir)?;
     let iso_path = instance_dir.join("cloud-init.iso");
 
     libvirt_access::prepare_storage_for_system_qemu(
@@ -1038,7 +1035,7 @@ pub async fn wait_for_ssh_login(
 /// déjà créées gardent l'ancienne. Celle-ci ne doit jamais être remplacée par une autre
 /// (le disque en copie sur écriture deviendrait incohérent).
 pub(crate) fn existing_base_image(disk_path: &Path) -> Result<PathBuf> {
-    let Some(base) = crate::disk::backing_file(disk_path)? else {
+    let Some(base) = hypervisor::current().disk_base(disk_path)? else {
         bail!(tr!(
             fr: "{} n'a pas d'image de base : disque inattendu pour une VM Virtum.",
             en: "{} has no base image: unexpected disk for a Virtum VM.",
@@ -1853,7 +1850,9 @@ mod tests {
         )
         .unwrap();
         let disk = d.join("disk.qcow2");
-        crate::disk::create_cow_disk(&old_base, &disk, None).unwrap();
+        crate::hypervisor::current()
+            .create_disk(&old_base, &disk, None)
+            .unwrap();
 
         assert_eq!(existing_base_image(&disk).unwrap(), old_base);
 
