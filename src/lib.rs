@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod firewall;
 pub mod fsutil;
 pub mod help_fr;
+mod hypervisor;
 pub mod i18n;
 pub mod images;
 pub mod inventory;

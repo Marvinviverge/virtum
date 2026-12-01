@@ -787,10 +787,7 @@ pub fn domain_state(vm_id: &str) -> Result<String> {
 /// `in shutdown` compte comme actif : QEMU tient encore le disque (verrou qcow2)
 /// tant que l'état n'est pas `shut off`.
 pub fn domain_is_active(state: &str) -> bool {
-    matches!(
-        state,
-        "running" | "paused" | "pmsuspended" | "blocked" | "unknown" | "in shutdown"
-    )
+    crate::hypervisor::VmState::from_label(state).is_active()
 }
 
 /// ACPI shutdown; no-op if the domain is undefined or already shut off.
@@ -1180,10 +1177,25 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, ["-c", "qemu:///system"]);
 
+        fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.extend(rust_files(&path));
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+            files
+        }
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(src).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        for path in rust_files(&src) {
+            let name = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             let text = std::fs::read_to_string(&path).unwrap();
             for (i, line) in text.lines().enumerate() {
                 let raw_command = line.contains(concat!("Command::new(", "\"virsh\")"));
