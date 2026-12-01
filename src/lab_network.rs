@@ -757,7 +757,8 @@ pub fn lab_instance_macs(
         .iter()
         .filter_map(|inst| {
             let machine = inst.machine_name.clone()?;
-            let mac = crate::libvirt::resolve_nic_mac(&instances_dir.join(&inst.id), &inst.id)?;
+            let mac =
+                crate::hypervisor::current().nic_mac(&instances_dir.join(&inst.id), &inst.id)?;
             Some((machine, mac.to_lowercase()))
         })
         .collect()

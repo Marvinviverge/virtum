@@ -5,7 +5,10 @@
 //! - l'usage des modules propres à libvirt (`crate::libvirt`, `crate::libvirt_access`,
 //!   `crate::ownership`) ;
 //! - le lancement des outils du moteur (`"virsh"`, `"qemu-img"`, `"virtiofsd"`, `"bwrap"`,
-//!   `"socat"`, `"cloud-localds"`).
+//!   `"socat"`, `"cloud-localds"`) ;
+//! - les fonctions de `lab_network` qui interrogent libvirt (réseau du lab, baux et
+//!   réservations DHCP). Ses fonctions pures (nom et sous-réseau du lab, contrôle des
+//!   adresses déclarées) restent communes.
 //!
 //! Les lignes de commentaire et le code de test (`#[cfg(test)]` en début de ligne, jusqu'à
 //! la fin du fichier) ne sont pas analysés.
@@ -23,12 +26,26 @@ const FORBIDDEN: &[&str] = &[
     "\"bwrap\"",
     "\"socat\"",
     "\"cloud-localds\"",
+    "lab_network::ensure_lab_network",
+    "lab_network::destroy_lab_network",
+    "lab_network::lab_network_is_defined",
+    "lab_network::lab_network_is_active",
+    "lab_network::defined_subnet",
+    "lab_network::subnet_conflicts",
+    "lab_network::dhcp_leases",
+    "lab_network::dhcp_hosts",
+    "lab_network::ensure_dhcp_reservation",
+    "lab_network::remove_dhcp_reservations",
+    "lab_network::used_networks",
+    "lab_network::network_for_lab",
 ];
 
 /// Le moteur libvirt : le nouveau module et le code qu'il reprend, qui le rejoindra à la
-/// fin de la migration.
+/// fin de la migration. `lab_network.rs` mêle encore le réseau libvirt du lab et des
+/// fonctions communes : il sera séparé à ce moment-là.
 const ENGINE: &[&str] = &[
     "hypervisor/libvirt.rs",
+    "lab_network.rs",
     "libvirt.rs",
     "libvirt_access.rs",
     "ownership.rs",
@@ -49,22 +66,14 @@ const TOLERATED: &[(&str, &str)] = &[
     ("doctor.rs", "crate::ownership"),
     ("images.rs", "\"qemu-img\""),
     ("images.rs", "crate::libvirt_access"),
-    ("lab.rs", "crate::ownership"),
-    ("lab_diff.rs", "crate::libvirt::"),
-    ("lab_diff.rs", "crate::ownership"),
-    ("lab_network.rs", "\"virsh\""),
-    ("lab_network.rs", "crate::libvirt::"),
-    ("lab_network.rs", "crate::ownership"),
     ("mounts.rs", "\"virtiofsd\""),
     ("mounts.rs", "crate::libvirt_access"),
     ("plan.rs", "\"cloud-localds\""),
     ("plan.rs", "\"socat\""),
     ("port_forward.rs", "\"socat\""),
     ("snapshot.rs", "\"qemu-img\""),
-    ("ssh.rs", "crate::libvirt::"),
     ("vm.rs", "crate::libvirt::"),
     ("vm.rs", "crate::libvirt_access"),
-    ("vm.rs", "crate::ownership"),
 ];
 
 /// Fichiers `.rs` de `dir` et de ses sous-dossiers, triés.

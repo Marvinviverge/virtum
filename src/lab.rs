@@ -89,12 +89,12 @@ async fn up_async(
     let lab_net = if virtumfile::lab_needs_isolated_network(&lab) {
         // Chevauchement avec un autre réseau (lab, `default`, interface de l'hôte) :
         // message clair et sous-réseau libre proposé, plutôt que l'erreur de libvirt.
-        let conflicts = lab_network::subnet_conflicts(&lab)?;
+        let conflicts = hypervisor::current().subnet_conflicts(&lab)?;
         if let Some(msg) = conflicts.first() {
             bail!("{msg}");
         }
         let no_vm = metadata::instances_for_lab(&metadata, &lab.name).is_empty();
-        Some(lab_network::ensure_lab_network(
+        Some(hypervisor::current().ensure_lab_network(
             &lab.name,
             lab_network::lab_subnet(&lab),
             no_vm,
@@ -130,8 +130,9 @@ async fn up_async(
         }
         let instance_dir = paths.instances.join(&vm_id);
         let orphan_instance = instance_dir.join("disk.qcow2").is_file();
-        let domain = hypervisor::current().exists(&vm_id);
-        if domain && !crate::ownership::domain_is_ours_for_instance(&vm_id, &instance_dir) {
+        let hv = hypervisor::current();
+        let domain = hv.exists(&vm_id);
+        if domain && !hv.is_ours(&vm_id, &instance_dir) {
             // Domaine absent de notre metadata qui n'est pas à cet état Virtum (même nom de
             // lab chez un autre utilisateur du même libvirt) : refus, même avec un disque
             // orphelin de notre côté.
@@ -143,11 +144,9 @@ async fn up_async(
                      does not belong to this Virtum state{}. Refusing to delete it: rename the lab \
                      (`name:`).",
                 lab.name,
-                match crate::ownership::domain_owner(&vm_id) {
-                    crate::ownership::Owner::Other(id) => {
-                        tr!(fr: " (propriétaire : {id})", en: " (owner: {id})")
-                    }
-                    _ => String::new(),
+                match hv.foreign_owner(&vm_id) {
+                    Some(id) => tr!(fr: " (propriétaire : {id})", en: " (owner: {id})"),
+                    None => String::new(),
                 }
             ));
         }
@@ -223,7 +222,7 @@ async fn up_async(
             if let (Some(ip), Some(net)) = (existing.static_ip.as_deref(), lab_net.as_deref()) {
                 // Réseau recréé à la main : la réservation est reposée (idempotent).
                 if let Some((_, mac)) = owners.iter().find(|(m, _)| m == machine) {
-                    lab_network::ensure_dhcp_reservation(net, mac, &existing.hostname, ip)?;
+                    hypervisor::current().reserve_ip(net, mac, &existing.hostname, ip)?;
                 }
             }
             jobs.push(UpJob::Resume {
@@ -265,7 +264,7 @@ async fn up_async(
             net_cfg.libvirt_network.as_deref(),
         ) {
             let hostname = format!("{}-{machine}", lab.name);
-            lab_network::ensure_dhcp_reservation(net, mac, &hostname, ip)?;
+            hypervisor::current().reserve_ip(net, mac, &hostname, ip)?;
             crate::verr!(
                 fr: "  '{machine_name}' : adresse déclarée {ip} (réservation DHCP)",
                 en: "  '{machine_name}': declared address {ip} (DHCP reservation)"
@@ -468,8 +467,9 @@ pub fn declared_ip_checks(
     if declared.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let leases = lab_network::dhcp_leases(net_name);
-    let hosts = lab_network::dhcp_hosts(net_name).unwrap_or_default();
+    let hv = hypervisor::current();
+    let leases = hv.leases(net_name);
+    let hosts = hv.reservations(net_name).unwrap_or_default();
     (
         lab_network::ip_conflicts(&declared, owners, &leases, &hosts),
         lab_network::stale_lease_warnings(&declared, owners, &leases),
@@ -852,7 +852,7 @@ async fn resume_lab_machine(
     }
     // Avant toute écriture libvirt (autostart, statut) : le domaine de ce nom peut être
     // celui d'un autre Virtum si le nôtre a disparu.
-    crate::ownership::ensure_domain_ours(vm_id, instance_dir)?;
+    hypervisor::current().ensure_ours(vm_id, instance_dir)?;
 
     let reference = existing.name.clone().unwrap_or_else(|| existing.id.clone());
 
@@ -983,7 +983,7 @@ async fn down_async(file: Option<PathBuf>, destroy: bool, purge: bool) -> Result
             }
         }
         if virtumfile::lab_needs_isolated_network(&lab) {
-            if let Err(err) = lab_network::destroy_lab_network(&lab.name) {
+            if let Err(err) = hypervisor::current().remove_lab_network(&lab.name) {
                 crate::verr!(
                     fr: "Avertissement: impossible de supprimer le réseau du lab '{}': {err:#}",
                     en: "Warning: cannot delete the lab network '{}': {err:#}",
@@ -1010,6 +1010,41 @@ async fn down_async(file: Option<PathBuf>, destroy: bool, purge: bool) -> Result
 
 #[cfg(test)]
 mod tests {
+    /// Une adresse déclarée (`ip:`) louée à la carte d'une autre machine du lab bloque ;
+    /// baux et réservations viennent du moteur.
+    #[test]
+    fn declared_ip_held_by_another_machine_blocks() {
+        use crate::hypervisor::fake::FakeHypervisor;
+        let lab = virtumfile::load_from_str(
+            "name: lab\nsubnet: 10.42.0.0/24\nmachines:\n  web:\n    os: debian-13\n    ip: 10.42.0.20\n  db:\n    os: debian-13\n",
+        )
+        .unwrap();
+        let owners = vec![
+            ("web".to_string(), "52:54:00:00:00:01".to_string()),
+            ("db".to_string(), "52:54:00:00:00:02".to_string()),
+        ];
+        let hv = FakeHypervisor::install();
+        assert_eq!(
+            declared_ip_checks(&lab, "virtum-lab-lab", &owners),
+            (vec![], vec![])
+        );
+
+        hv.add_lease(
+            "virtum-lab-lab",
+            lab_network::DhcpLease {
+                mac: "52:54:00:00:00:02".into(),
+                ip: "10.42.0.20".into(),
+                expiry: None,
+            },
+        );
+        let (errors, _) = declared_ip_checks(&lab, "virtum-lab-lab", &owners);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("10.42.0.20") && errors[0].contains("db"),
+            "{errors:?}"
+        );
+    }
+
     use super::*;
 
     #[test]
