@@ -3,12 +3,15 @@
 //! Délègue au code libvirt existant (`crate::libvirt`), sans le modifier : il rejoindra ce
 //! dossier à la fin de la migration.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use anyhow::Result;
 
-use super::{Hypervisor, NetworkArgs, Resources, VmState};
-use crate::libvirt;
+use super::{Hypervisor, IpLookup, NetworkArgs, Resources, VmState};
+use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
+use crate::virtumfile::Virtumfile;
+use crate::{libvirt, ownership, tr};
 
 pub(crate) struct Libvirt;
 
@@ -19,6 +22,14 @@ impl Hypervisor for Libvirt {
 
     fn state(&self, vm_id: &str) -> Result<VmState> {
         libvirt::domain_state(vm_id).map(|label| VmState::from_label(&label))
+    }
+
+    fn start(&self, vm_id: &str) -> Result<()> {
+        libvirt::start_domain(vm_id)
+    }
+
+    fn shutdown(&self, vm_id: &str) -> Result<()> {
+        libvirt::shutdown_domain(vm_id)
     }
 
     fn kill(&self, vm_id: &str) -> Result<()> {
@@ -60,4 +71,157 @@ impl Hypervisor for Libvirt {
             network.bridge_interface,
         )
     }
+
+    fn is_ours(&self, vm_id: &str, instance_dir: &Path) -> bool {
+        ownership::domain_is_ours_for_instance(vm_id, instance_dir)
+    }
+
+    fn ensure_ours(&self, vm_id: &str, instance_dir: &Path) -> Result<()> {
+        ownership::ensure_domain_ours(vm_id, instance_dir)
+    }
+
+    fn foreign_owner(&self, vm_id: &str) -> Option<String> {
+        match ownership::domain_owner(vm_id) {
+            ownership::Owner::Other(id) => Some(id),
+            ownership::Owner::Us | ownership::Owner::Unknown => None,
+        }
+    }
+
+    fn default_network(&self) -> &'static str {
+        libvirt::LIBVIRT_DEFAULT_NETWORK
+    }
+
+    fn ensure_lab_network(
+        &self,
+        lab_name: &str,
+        subnet: LabSubnet,
+        can_recreate: bool,
+    ) -> Result<String> {
+        lab_network::ensure_lab_network(lab_name, subnet, can_recreate)
+    }
+
+    fn remove_lab_network(&self, lab_name: &str) -> Result<()> {
+        lab_network::destroy_lab_network(lab_name)
+    }
+
+    fn network_defined(&self, network: &str) -> Result<bool> {
+        lab_network::lab_network_is_defined(network)
+    }
+
+    fn network_active(&self, network: &str) -> Result<bool> {
+        lab_network::lab_network_is_active(network)
+    }
+
+    fn network_subnet(&self, network: &str) -> Result<Option<(Ipv4Addr, u8)>> {
+        lab_network::defined_subnet(network)
+    }
+
+    fn subnet_conflicts(&self, lab: &Virtumfile) -> Result<Vec<String>> {
+        lab_network::subnet_conflicts(lab)
+    }
+
+    fn leases(&self, network: &str) -> Vec<DhcpLease> {
+        lab_network::dhcp_leases(network)
+    }
+
+    fn reservations(&self, network: &str) -> Result<Vec<DhcpHost>> {
+        lab_network::dhcp_hosts(network)
+    }
+
+    fn reserve_ip(&self, network: &str, mac: &str, name: &str, ip: &str) -> Result<()> {
+        lab_network::ensure_dhcp_reservation(network, mac, name, ip)
+    }
+
+    fn release_ips(&self, network: &str, mac: &str) -> Result<usize> {
+        lab_network::remove_dhcp_reservations(network, mac)
+    }
+
+    fn nic_mac(&self, instance_dir: &Path, vm_id: &str) -> Option<String> {
+        libvirt::resolve_nic_mac(instance_dir, vm_id)
+    }
+
+    fn ip_candidates<'a>(
+        &'a self,
+        vm_id: &'a str,
+        lookup: IpLookup<'a>,
+    ) -> Box<dyn Iterator<Item = String> + 'a> {
+        match lookup {
+            IpLookup::Network { name } => Box::new(network_ip_candidates(vm_id, name)),
+            IpLookup::Bridge { .. } => Box::new(bridge_ip_candidates(vm_id)),
+        }
+    }
+
+    fn guest_agent_ip(&self, vm_id: &str) -> Option<String> {
+        libvirt::guest_network_ipv4_from_agent(vm_id)
+    }
+
+    fn ip_troubleshooting(&self, vm_id: &str, lookup: IpLookup<'_>) -> String {
+        match lookup {
+            IpLookup::Network { name } => tr!(
+                fr: "- Vérifiez `virsh domifaddr {vm_id}` et `virsh net-dhcp-leases {name}`\n",
+                en: "- Check `virsh domifaddr {vm_id}` and `virsh net-dhcp-leases {name}`\n"
+            ),
+            IpLookup::Bridge { host_interface } => tr!(
+                fr: "- Interface hôte : {host_interface} (doit être celle de la route par défaut : `ip route`)\n\
+                 - Partage téléphone / Wi‑Fi : macvtap échoue souvent ; essayez `--bridge-interface <iface>`\n\
+                 - Vérifiez `virsh domifaddr {vm_id}` et `ip neigh` après ~2 min (cloud-init)\n",
+                en: "- Host interface: {host_interface} (must be the one of the default route: `ip route`)\n\
+                 - Phone tethering / Wi‑Fi: macvtap often fails; try `--bridge-interface <iface>`\n\
+                 - Check `virsh domifaddr {vm_id}` and `ip neigh` after ~2 min (cloud-init)\n"
+            ),
+        }
+    }
+}
+
+/// Carte sur un réseau libvirt : `domifaddr` (toutes sources), agent invité, puis bail
+/// DHCP de la MAC de la VM. Chaque source n'est interrogée que si les précédentes n'ont
+/// rien donné d'utilisable.
+fn network_ip_candidates<'a>(
+    vm_id: &'a str,
+    network: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let domifaddr = std::iter::once_with(move || libvirt::domifaddr_all_sources(vm_id))
+        .flatten()
+        .filter_map(|output| libvirt::parse_ipv4_from_domifaddr(&output));
+    let agent =
+        std::iter::once_with(move || libvirt::guest_network_ipv4_from_agent(vm_id)).flatten();
+    let lease = std::iter::once_with(move || {
+        let mac = libvirt::domiflist(vm_id)
+            .ok()
+            .and_then(|output| libvirt::parse_mac_from_domiflist(&output))?;
+        let leases = libvirt::net_dhcp_leases(network).ok()?;
+        libvirt::parse_ipv4_from_dhcp_leases(&leases, &mac)
+            .filter(|ip| dhcp_lease_mac_matches(&leases, ip, &mac))
+    })
+    .flatten();
+    domifaddr.chain(agent).chain(lease)
+}
+
+/// Carte macvtap sur le réseau local : `domifaddr` (meilleure adresse de chaque source),
+/// agent invité, puis voisins ARP de la MAC.
+fn bridge_ip_candidates(vm_id: &str) -> impl Iterator<Item = String> + '_ {
+    let domifaddr = std::iter::once_with(move || libvirt::domifaddr_all_sources(vm_id))
+        .flatten()
+        .filter_map(|output| {
+            libvirt::select_best_bridge_ipv4(libvirt::parse_all_ipv4_from_domifaddr(&output))
+        });
+    let agent = std::iter::once_with(move || libvirt::guest_network_bridge_ipv4_from_agent(vm_id))
+        .flatten();
+    let neighbor = std::iter::once_with(move || {
+        let output = libvirt::domiflist(vm_id).ok()?;
+        let mac = libvirt::parse_mac_from_domiflist(&output)?;
+        libvirt::neighbor_ipv4_for_mac(&mac)
+    })
+    .flatten();
+    domifaddr.chain(agent).chain(neighbor)
+}
+
+/// Vérifie que l'IP du bail DHCP correspond bien au MAC de cette VM (colonne MAC,
+/// jamais le client-id ou le nom d'hôte choisis par l'invité).
+fn dhcp_lease_mac_matches(leases: &str, ip: &str, mac: &str) -> bool {
+    let mac = mac.to_ascii_lowercase();
+    leases
+        .lines()
+        .filter_map(libvirt::parse_dhcp_lease_line)
+        .any(|l| l.mac == mac && l.ip == ip)
 }

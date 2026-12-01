@@ -1,12 +1,15 @@
 //! Systèmes sans moteur de VM (tout sauf Linux pour l'instant) : Virtum compile, et chaque
 //! opération refuse avec un message clair.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use super::{Hypervisor, NetworkArgs, Resources, VmState};
+use super::{Hypervisor, IpLookup, NetworkArgs, Resources, VmState};
+use crate::lab_network::{DhcpHost, DhcpLease, LabSubnet};
 use crate::tr;
+use crate::virtumfile::Virtumfile;
 
 pub(crate) struct Unsupported;
 
@@ -23,6 +26,14 @@ impl Hypervisor for Unsupported {
     }
 
     fn state(&self, _vm_id: &str) -> Result<VmState> {
+        refuse()
+    }
+
+    fn start(&self, _vm_id: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn shutdown(&self, _vm_id: &str) -> Result<()> {
         refuse()
     }
 
@@ -54,5 +65,86 @@ impl Hypervisor for Unsupported {
         _network: NetworkArgs<'_>,
     ) -> Result<()> {
         refuse()
+    }
+
+    fn is_ours(&self, _vm_id: &str, _instance_dir: &Path) -> bool {
+        false
+    }
+
+    fn ensure_ours(&self, _vm_id: &str, _instance_dir: &Path) -> Result<()> {
+        refuse()
+    }
+
+    fn foreign_owner(&self, _vm_id: &str) -> Option<String> {
+        None
+    }
+
+    fn default_network(&self) -> &'static str {
+        "default"
+    }
+
+    fn ensure_lab_network(
+        &self,
+        _lab_name: &str,
+        _subnet: LabSubnet,
+        _can_recreate: bool,
+    ) -> Result<String> {
+        refuse()
+    }
+
+    fn remove_lab_network(&self, _lab_name: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn network_defined(&self, _network: &str) -> Result<bool> {
+        refuse()
+    }
+
+    fn network_active(&self, _network: &str) -> Result<bool> {
+        refuse()
+    }
+
+    fn network_subnet(&self, _network: &str) -> Result<Option<(Ipv4Addr, u8)>> {
+        refuse()
+    }
+
+    fn subnet_conflicts(&self, _lab: &Virtumfile) -> Result<Vec<String>> {
+        refuse()
+    }
+
+    fn leases(&self, _network: &str) -> Vec<DhcpLease> {
+        Vec::new()
+    }
+
+    fn reservations(&self, _network: &str) -> Result<Vec<DhcpHost>> {
+        refuse()
+    }
+
+    fn reserve_ip(&self, _network: &str, _mac: &str, _name: &str, _ip: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn release_ips(&self, _network: &str, _mac: &str) -> Result<usize> {
+        refuse()
+    }
+
+    fn nic_mac(&self, _instance_dir: &Path, _vm_id: &str) -> Option<String> {
+        None
+    }
+
+    fn ip_candidates<'a>(
+        &'a self,
+        _vm_id: &'a str,
+        _lookup: IpLookup<'a>,
+    ) -> Box<dyn Iterator<Item = String> + 'a> {
+        Box::new(std::iter::empty())
+    }
+
+    fn guest_agent_ip(&self, _vm_id: &str) -> Option<String> {
+        None
+    }
+
+    fn ip_troubleshooting(&self, _vm_id: &str, _lookup: IpLookup<'_>) -> String {
+        String::new()
     }
 }

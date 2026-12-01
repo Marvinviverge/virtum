@@ -843,7 +843,7 @@ async fn apply_machine(
     let was_running = hypervisor::current().is_active(vm_id);
 
     // Même nom de domaine qu'une VM d'un autre Virtum : ne rien arrêter ni redéfinir.
-    crate::ownership::ensure_domain_ours(vm_id, &instance_dir)?;
+    hypervisor::current().ensure_ours(vm_id, &instance_dir)?;
     port_forward::stop_instance_proxies(&instance_dir);
 
     if (needs_stop || ip_renew) && was_running {
@@ -1086,7 +1086,8 @@ fn apply_static_ip(
         fr: "`ip:` nécessite le réseau du lab (virtum-lab-*)",
         en: "`ip:` requires the lab network (virtum-lab-*)"
     ))?;
-    let mac = crate::libvirt::resolve_nic_mac(instance_dir, vm_id).with_context(|| {
+    let hv = hypervisor::current();
+    let mac = hv.nic_mac(instance_dir, vm_id).with_context(|| {
         tr!(
             fr: "MAC de la carte lab introuvable pour {vm_id}",
             en: "Lab NIC MAC address not found for {vm_id}"
@@ -1094,7 +1095,7 @@ fn apply_static_ip(
     })?;
     match ip {
         Some(ip) => {
-            lab_network::ensure_dhcp_reservation(net, &mac, hostname, ip)?;
+            hv.reserve_ip(net, &mac, hostname, ip)?;
             eprintln!(
                 "{}",
                 tr!(
@@ -1104,7 +1105,7 @@ fn apply_static_ip(
             );
         }
         None => {
-            lab_network::remove_dhcp_reservations(net, &mac)?;
+            hv.release_ips(net, &mac)?;
             eprintln!(
                 "{}",
                 tr!(
