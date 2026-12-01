@@ -1,11 +1,11 @@
-//! Copy-on-Write instance disks via qemu-img (step 10).
+//! Taille des disques d'instance : `disk_size:` / `--disk-size`, libellés, contrôle par
+//! rapport à l'image de base. Les disques eux-mêmes sont créés par le moteur de VM
+//! (`crate::hypervisor`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
 
-use crate::command::{path_arg, run_command};
 use crate::tr;
 
 const MIN_DISK_BYTES: u64 = 1 << 30; // 1 GiB
@@ -110,133 +110,9 @@ pub fn format_virtual_size_label(bytes: u64) -> String {
     }
 }
 
-/// Taille virtuelle d'une image (`qemu-img info -U` : lisible même VM allumée).
-pub fn image_virtual_size_bytes(path: &Path) -> Result<u64> {
-    let output = run_command(
-        "qemu-img",
-        &["info", "-U", "--output=json", path_arg(path)?],
-    )?;
-    if !output.status.success() {
-        bail!(tr!(
-            fr: "qemu-img info a échoué pour {} : {}",
-            en: "qemu-img info failed for {}: {}",
-            path.display(),
-            crate::output::sanitize_terminal(&String::from_utf8_lossy(&output.stderr))
-        ));
-    }
-    let json: Value = serde_json::from_slice(&output.stdout).context(tr!(
-        fr: "Impossible de parser la sortie qemu-img info (JSON)",
-        en: "Cannot parse the qemu-img info output (JSON)"
-    ))?;
-    json.get("virtual-size")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| {
-            anyhow::anyhow!(tr!(
-                fr: "Champ virtual-size absent dans qemu-img info pour {}",
-                en: "Field virtual-size missing from qemu-img info for {}",
-                path.display()
-            ))
-        })
-}
-
-/// Creates `disk.qcow2` as a COW overlay on the read-only base cloud image.
-///
-/// Si `size` est `Some`, la taille virtuelle du disque instance est fixée (doit être
-/// >= à l'image de base). cloud-init doit agrandir la partition si `size` > base.
-pub fn create_cow_disk(base_image: &Path, disk_path: &Path, size: Option<&DiskSize>) -> Result<()> {
-    let parent = disk_path.parent().with_context(|| {
-        tr!(
-            fr: "Répertoire parent absent pour {}",
-            en: "No parent directory for {}",
-            disk_path.display()
-        )
-    })?;
-    if !parent.is_dir() {
-        bail!(tr!(
-            fr: "Le répertoire d'instance n'existe pas: {}. \
-             Créez-le avant d'appeler create_cow_disk.",
-            en: "The instance directory does not exist: {}. \
-             Create it before calling create_cow_disk.",
-            parent.display()
-        ));
-    }
-
-    if disk_path.exists() {
-        bail!(tr!(
-            fr: "Le disque instance existe déjà: {}",
-            en: "The instance disk already exists: {}",
-            disk_path.display()
-        ));
-    }
-
-    let mut args = vec![
-        "create",
-        "-f",
-        "qcow2",
-        "-F",
-        "qcow2",
-        "-b",
-        path_arg(base_image)?,
-        path_arg(disk_path)?,
-    ];
-
-    if let Some(sz) = size {
-        args.push(sz.qemu_arg.as_str());
-    }
-
-    run_command("qemu-img", &args).with_context(|| {
-        tr!(
-            fr: "Impossible de créer le disque COW {} depuis {}",
-            en: "Cannot create the COW disk {} from {}",
-            disk_path.display(),
-            base_image.display()
-        )
-    })?;
-
-    Ok(())
-}
-
-/// Agrandit un disque qcow2 existant. Retourne `true` si la partition invitée doit être étendue (growpart).
-pub fn resize_cow_disk(disk_path: &Path, target: &DiskSize) -> Result<bool> {
-    if !disk_path.is_file() {
-        bail!(tr!(
-            fr: "Disque instance introuvable: {}",
-            en: "Instance disk not found: {}",
-            disk_path.display()
-        ));
-    }
-    let current = image_virtual_size_bytes(disk_path)?;
-    if target.bytes < current {
-        bail!(tr!(
-            fr: "Réduction du disque non supportée (actuel {}, demandé {}). \
-             Utilisez `virtum down --destroy` puis `virtum up` pour recréer la machine.",
-            en: "Shrinking the disk is not supported (current {}, requested {}). \
-             Run `virtum down --destroy` then `virtum up` to recreate the machine.",
-            format_virtual_size_label(current),
-            target.qemu_arg
-        ));
-    }
-    if target.bytes == current {
-        return Ok(false);
-    }
-    run_command(
-        "qemu-img",
-        &["resize", path_arg(disk_path)?, target.qemu_arg.as_str()],
-    )
-    .with_context(|| {
-        tr!(
-            fr: "qemu-img resize a échoué pour {} → {}",
-            en: "qemu-img resize failed for {} → {}",
-            disk_path.display(),
-            target.qemu_arg
-        )
-    })?;
-    Ok(true)
-}
-
 /// Valide `--disk-size` par rapport à l'image de base ; indique si growpart est nécessaire.
 pub fn plan_disk_size(base_image: &Path, size: &DiskSize) -> Result<bool> {
-    let base_bytes = image_virtual_size_bytes(base_image)?;
+    let base_bytes = crate::hypervisor::current().disk_size(base_image)?;
     if size.bytes < base_bytes {
         bail!(tr!(
             fr: "--disk-size {} est inférieur à la taille de l'image de base ({}). \
@@ -251,40 +127,35 @@ pub fn plan_disk_size(base_image: &Path, size: &DiskSize) -> Result<bool> {
     Ok(size.bytes > base_bytes)
 }
 
-/// Image de base d'un disque COW (`None` si le disque est autonome). Lecture seule (`-U`),
-/// fonctionne VM allumée et même si l'image de base a disparu.
-pub fn backing_file(disk_path: &Path) -> Result<Option<PathBuf>> {
-    let output = run_command(
-        "qemu-img",
-        &["info", "-U", "--output=json", path_arg(disk_path)?],
-    )?;
-    parse_backing_file(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_backing_file(json: &str) -> Result<Option<PathBuf>> {
-    let info: Value = serde_json::from_str(json).context(tr!(
-        fr: "Impossible de parser la sortie qemu-img info (JSON)",
-        en: "Cannot parse the qemu-img info output (JSON)"
-    ))?;
-    Ok(info
-        .get("full-backing-filename")
-        .or_else(|| info.get("backing-filename"))
-        .and_then(Value::as_str)
-        .map(PathBuf::from))
-}
-
-/// Returns true if `qemu-img info` reports the expected backing file.
-pub fn cow_disk_has_backing_file(disk_path: &Path, base_image: &Path) -> Result<bool> {
-    let output = run_command("qemu-img", &["info", path_arg(disk_path)?])?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let base = base_image.to_string_lossy();
-    Ok(stdout.contains(&format!("backing file: {base}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+
+    /// La taille demandée est comparée à celle de l'image de base, lue par le moteur.
+    #[test]
+    fn disk_size_is_checked_against_the_base_image() {
+        use crate::hypervisor::fake::{FakeDisk, FakeHypervisor};
+        let hv = FakeHypervisor::install();
+        let base = Path::new("/var/lib/virtum/images/debian-13.qcow2");
+        hv.add_disk(
+            base,
+            FakeDisk {
+                size: 3 << 30,
+                ..FakeDisk::default()
+            },
+        );
+        assert!(plan_disk_size(base, &parse_disk_size("2G").unwrap()).is_err());
+        assert!(!plan_disk_size(base, &parse_disk_size("3G").unwrap()).unwrap());
+        assert!(plan_disk_size(base, &parse_disk_size("10G").unwrap()).unwrap());
+
+        let disk = Path::new("/var/lib/virtum/instances/vm-1/disk.qcow2");
+        crate::hypervisor::current()
+            .create_disk(base, disk, Some(&parse_disk_size("10G").unwrap()))
+            .unwrap();
+        let created = hv.disk(disk).unwrap();
+        assert_eq!(created.size, 10 << 30);
+        assert_eq!(created.base.as_deref(), Some(base));
+    }
 
     #[test]
     fn parse_disk_size_accepts_common_units() {
@@ -296,81 +167,5 @@ mod tests {
     #[test]
     fn parse_disk_size_rejects_too_small() {
         assert!(parse_disk_size("512M").is_err());
-    }
-
-    #[test]
-    fn create_cow_disk_requires_parent_directory() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let base = dir.join("base.qcow2");
-        let disk = dir.join("missing-parent").join("disk.qcow2");
-        let err = create_cow_disk(&base, &disk, None).unwrap_err();
-        assert!(err.to_string().contains("n'existe pas"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn create_cow_disk_with_qemu_img() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-cow-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("base.qcow2");
-        let disk = dir.join("disk.qcow2");
-        run_command(
-            "qemu-img",
-            &["create", "-f", "qcow2", path_arg(&base).unwrap(), "1G"],
-        )
-        .unwrap();
-        create_cow_disk(&base, &disk, None).unwrap();
-        assert!(disk.is_file());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_backing_file_prefers_full_path() {
-        let json = r#"{"backing-filename": "base.qcow2",
-                       "full-backing-filename": "/var/lib/virtum/images/base.qcow2"}"#;
-        assert_eq!(
-            parse_backing_file(json).unwrap(),
-            Some(PathBuf::from("/var/lib/virtum/images/base.qcow2"))
-        );
-        assert_eq!(parse_backing_file(r#"{"format": "qcow2"}"#).unwrap(), None);
-    }
-
-    #[test]
-    fn backing_file_readable_after_base_removed() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-backing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("base.qcow2");
-        let disk = dir.join("disk.qcow2");
-        run_command(
-            "qemu-img",
-            &["create", "-f", "qcow2", path_arg(&base).unwrap(), "1G"],
-        )
-        .unwrap();
-        create_cow_disk(&base, &disk, None).unwrap();
-        assert_eq!(backing_file(&disk).unwrap(), Some(base.clone()));
-        fs::remove_file(&base).unwrap();
-        assert_eq!(backing_file(&disk).unwrap(), Some(base));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn create_cow_disk_with_explicit_size() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-sized-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("base.qcow2");
-        let disk = dir.join("disk.qcow2");
-        run_command(
-            "qemu-img",
-            &["create", "-f", "qcow2", path_arg(&base).unwrap(), "1G"],
-        )
-        .unwrap();
-        let size = parse_disk_size("10G").unwrap();
-        create_cow_disk(&base, &disk, Some(&size)).unwrap();
-        assert_eq!(image_virtual_size_bytes(&disk).unwrap(), size.bytes);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

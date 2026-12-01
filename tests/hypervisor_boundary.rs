@@ -40,11 +40,13 @@ const FORBIDDEN: &[&str] = &[
     "lab_network::network_for_lab",
 ];
 
-/// Le moteur libvirt : le nouveau module et le code qu'il reprend, qui le rejoindra à la
-/// fin de la migration. `lab_network.rs` mêle encore le réseau libvirt du lab et des
-/// fonctions communes : il sera séparé à ce moment-là.
+/// Dossier du moteur libvirt.
+const ENGINE_DIR: &str = "hypervisor/libvirt/";
+
+/// Code libvirt pas encore déplacé dans [`ENGINE_DIR`] ; il le rejoindra à la fin de la
+/// migration. `lab_network.rs` mêle encore le réseau libvirt du lab et des fonctions
+/// communes : il sera séparé à ce moment-là.
 const ENGINE: &[&str] = &[
-    "hypervisor/libvirt.rs",
     "lab_network.rs",
     "libvirt.rs",
     "libvirt_access.rs",
@@ -55,8 +57,6 @@ const ENGINE: &[&str] = &[
 /// vide à la fin de la migration ; une entrée qui ne correspond plus à rien fait échouer
 /// le test (la retirer).
 const TOLERATED: &[(&str, &str)] = &[
-    ("cloud_init.rs", "\"cloud-localds\""),
-    ("disk.rs", "\"qemu-img\""),
     ("doctor.rs", "\"cloud-localds\""),
     ("doctor.rs", "\"qemu-img\""),
     ("doctor.rs", "\"socat\""),
@@ -64,14 +64,11 @@ const TOLERATED: &[(&str, &str)] = &[
     ("doctor.rs", "crate::libvirt::"),
     ("doctor.rs", "crate::libvirt;"),
     ("doctor.rs", "crate::ownership"),
-    ("images.rs", "\"qemu-img\""),
-    ("images.rs", "crate::libvirt_access"),
     ("mounts.rs", "\"virtiofsd\""),
     ("mounts.rs", "crate::libvirt_access"),
     ("plan.rs", "\"cloud-localds\""),
     ("plan.rs", "\"socat\""),
     ("port_forward.rs", "\"socat\""),
-    ("snapshot.rs", "\"qemu-img\""),
     ("vm.rs", "crate::libvirt::"),
     ("vm.rs", "crate::libvirt_access"),
 ];
@@ -121,7 +118,7 @@ fn only_the_libvirt_engine_talks_to_libvirt() {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        if ENGINE.contains(&name.as_str()) {
+        if name.starts_with(ENGINE_DIR) || ENGINE.contains(&name.as_str()) {
             continue;
         }
         let src = std::fs::read_to_string(&path).unwrap();

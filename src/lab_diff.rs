@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::config::VirtumPaths;
-use crate::disk::{
-    format_virtual_size_label, image_virtual_size_bytes, parse_disk_size, resize_cow_disk, DiskSize,
-};
+use crate::disk::{format_virtual_size_label, parse_disk_size, DiskSize};
 use crate::firewall;
 use crate::hypervisor::{self, NetworkArgs, Resources};
 use crate::lab_network;
@@ -392,7 +390,7 @@ pub fn diff_machine(
         let desired = parse_disk_size(desired_size)?;
         let disk_path = instance_dir.join("disk.qcow2");
         let current_label = if disk_path.is_file() {
-            format_virtual_size_label(image_virtual_size_bytes(&disk_path)?)
+            format_virtual_size_label(hypervisor::current().disk_size(&disk_path)?)
         } else {
             instance
                 .disk_size
@@ -474,7 +472,7 @@ fn disk_size_differs(disk_path: &Path, desired: &DiskSize) -> Result<bool> {
     if !disk_path.is_file() {
         return Ok(true);
     }
-    let current = image_virtual_size_bytes(disk_path)?;
+    let current = hypervisor::current().disk_size(disk_path)?;
     Ok(current != desired.bytes)
 }
 
@@ -872,7 +870,7 @@ async fn apply_machine(
                 let disk_path = instance_dir.join("disk.qcow2");
                 // L'image dont dépend ce disque, pas l'image actuelle de l'OS.
                 crate::vm::existing_base_image(&disk_path)?;
-                if resize_cow_disk(&disk_path, &size)? {
+                if hypervisor::current().resize_disk(&disk_path, &size)? {
                     grow_guest = true;
                 }
                 new_disk_label = Some(to_label.clone());
