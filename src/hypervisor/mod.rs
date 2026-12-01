@@ -10,7 +10,8 @@
 //! démarrage, leur arrêt et leur suppression, leur appartenance à cet état Virtum, le
 //! démarrage au boot, les ressources (RAM, vCPU), le réseau des labs, les baux et
 //! réservations DHCP, la recherche de l'adresse IP d'une VM, les disques, les instantanés,
-//! les images de base et le disque d'amorçage cloud-init.
+//! les images de base et le disque d'amorçage cloud-init, la définition des VM, les
+//! dossiers partagés et les ports redirigés.
 //! `tests/hypervisor_boundary.rs` liste ce qui appelle encore libvirt directement.
 
 use std::net::Ipv4Addr;
@@ -100,6 +101,46 @@ pub(crate) enum IpLookup<'a> {
     Network { name: &'a str },
     /// Carte sur le réseau local de l'hôte.
     Bridge { host_interface: &'a str },
+}
+
+/// Carte réseau d'une VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Nic {
+    /// Réseau virtuel (réseau d'un lab ou réseau par défaut).
+    Network { name: String },
+    /// Réseau local de l'hôte, par son interface physique.
+    Bridge { host_interface: String },
+}
+
+/// Dossier partagé avec la VM : tag vu par l'invité et point de connexion préparé par
+/// [`Hypervisor::prepare_shares`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShareSpec {
+    pub tag: String,
+    pub socket: PathBuf,
+}
+
+/// Description d'une nouvelle VM, indépendante du moteur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmSpec {
+    pub vm_id: String,
+    pub ram_mb: u32,
+    pub vcpus: u32,
+    pub disk: PathBuf,
+    /// Disque d'amorçage cloud-init.
+    pub seed: PathBuf,
+    pub nics: Vec<Nic>,
+    /// MAC de la première carte (gardée d'une définition à l'autre).
+    pub mac: Option<String>,
+    pub shares: Vec<ShareSpec>,
+}
+
+/// Définition d'une VM enregistrée dans son dossier d'instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Definition {
+    pub path: PathBuf,
+    /// MAC de la première carte, si la définition en contient une.
+    pub mac: Option<String>,
 }
 
 /// Image téléchargée ou en cache, telle que la voit le moteur.
@@ -268,6 +309,77 @@ pub(crate) trait Hypervisor: Sync {
     /// Construit le disque d'amorçage cloud-init à partir de `user-data` et `meta-data`
     /// du dossier d'instance ; renvoie son chemin.
     fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf>;
+
+    // --- Définition des VM ----------------------------------------------------------
+
+    /// Enregistre la définition d'une nouvelle VM dans son dossier ; renvoie son chemin.
+    fn write_definition(&self, instance_dir: &Path, spec: &VmSpec) -> Result<PathBuf>;
+
+    /// Réécrit la définition d'une VM existante en gardant RAM, vCPU et MAC ; réseaux
+    /// selon `network`, ou ceux de la définition actuelle.
+    fn refresh_definition(
+        &self,
+        instance_dir: &Path,
+        vm_id: &str,
+        network: NetworkArgs<'_>,
+    ) -> Result<Definition>;
+
+    /// Réseaux de la définition enregistrée : `(réseau virtuel, interface LAN)`, `None`
+    /// sans définition.
+    fn stored_networks(
+        &self,
+        instance_dir: &Path,
+    ) -> Result<Option<(Option<String>, Option<String>)>>;
+
+    /// Déclare la VM au moteur depuis sa définition ; `replace` remplace une déclaration
+    /// existante (VM arrêtée de force puis retirée).
+    fn define(&self, vm_id: &str, definition: &Path, replace: bool) -> Result<()>;
+
+    /// Droits d'accès du moteur aux fichiers de l'instance (image de base, disque, disque
+    /// d'amorçage, points de connexion des partages).
+    fn prepare_instance_storage(
+        &self,
+        paths: &crate::config::VirtumPaths,
+        base_image: &Path,
+        instance_dir: &Path,
+        disk: &Path,
+        seed: &Path,
+        shares: bool,
+    ) -> Result<()>;
+
+    /// Pistes à ajouter quand le démarrage d'une VM échoue (droits d'accès).
+    fn start_failure_hint(&self, paths: &crate::config::VirtumPaths) -> String;
+
+    // --- Dossiers partagés ----------------------------------------------------------
+
+    /// Refus clair, avant toute création, si les partages demandés sont impossibles sur
+    /// cet hôte (lecture seule comprise).
+    fn check_shares(&self, mounts: &[crate::mounts::ResolvedMount]) -> Result<()>;
+
+    /// Prépare (ou relance) le service de chaque partage ; remplit leur point de
+    /// connexion et enregistre l'état des partages de l'instance.
+    fn prepare_shares(
+        &self,
+        instance_dir: &Path,
+        mounts: &mut [crate::mounts::ResolvedMount],
+    ) -> Result<()>;
+
+    /// Arrête les services de partage de l'instance (sans erreur s'il n'y en a pas).
+    fn teardown_shares(&self, instance_dir: &Path);
+
+    // --- Ports redirigés ------------------------------------------------------------
+
+    /// Redirige les ports de l'hôte vers la VM (remplace les redirections en place).
+    fn start_port_forwards(
+        &self,
+        instance_dir: &Path,
+        guest_ip: &str,
+        forwards: &[crate::port_forward::PortForward],
+        bind: crate::port_forward::PortBind,
+    ) -> Result<()>;
+
+    /// Arrête les redirections de l'instance (sans erreur s'il n'y en a pas).
+    fn stop_port_forwards(&self, instance_dir: &Path);
 }
 
 /// Moteur de VM de cet hôte.
@@ -292,6 +404,45 @@ fn platform() -> &'static dyn Hypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Faux moteur : partages refusables, redirections remplacées puis arrêtées.
+    #[test]
+    fn fake_shares_and_forwards() {
+        use crate::port_forward::{PortBind, PortForward};
+        let hv = fake::FakeHypervisor::install();
+        let dir = Path::new("/var/lib/virtum/instances/vm-1");
+        let mut mounts = vec![crate::mounts::ResolvedMount {
+            name: "app".into(),
+            host: "./app".into(),
+            guest: "~/app".into(),
+            host_abs: PathBuf::from("/srv/app"),
+            guest_path: "/home/virtum/app".into(),
+            socket_path: PathBuf::new(),
+            virtiofsd_pid: None,
+            virtumfile_dir: None,
+            read_only: true,
+        }];
+        current().check_shares(&mounts).unwrap();
+        current().prepare_shares(dir, &mut mounts).unwrap();
+        assert_eq!(mounts[0].socket_path, dir.join("virtiofs-app.sock"));
+        hv.refuse_shares();
+        assert!(current().check_shares(&mounts).is_err());
+        assert!(
+            current().check_shares(&[]).is_ok(),
+            "aucun partage : rien à refuser"
+        );
+
+        let forward = PortForward {
+            host_port: 18080,
+            guest_port: 80,
+        };
+        current()
+            .start_port_forwards(dir, "192.168.68.5", &[forward], PortBind::Local)
+            .unwrap();
+        assert_eq!(hv.forwards_of(dir).unwrap().0, "192.168.68.5");
+        current().stop_port_forwards(dir);
+        assert!(hv.forwards_of(dir).is_none());
+    }
 
     /// Hors de Linux, chaque opération refuse avec un message clair, sans paniquer.
     #[test]

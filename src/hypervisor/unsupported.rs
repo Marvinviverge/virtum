@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
+use super::{Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmSpec, VmState};
 use crate::lab_network::{DhcpHost, DhcpLease, LabSubnet};
 use crate::tr;
 use crate::virtumfile::Virtumfile;
@@ -196,4 +196,70 @@ impl Hypervisor for Unsupported {
     fn build_seed(&self, _instance_dir: &Path) -> Result<PathBuf> {
         refuse()
     }
+
+    fn write_definition(&self, _instance_dir: &Path, _spec: &VmSpec) -> Result<PathBuf> {
+        refuse()
+    }
+
+    fn refresh_definition(
+        &self,
+        _instance_dir: &Path,
+        _vm_id: &str,
+        _network: NetworkArgs<'_>,
+    ) -> Result<Definition> {
+        refuse()
+    }
+
+    fn stored_networks(
+        &self,
+        _instance_dir: &Path,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        refuse()
+    }
+
+    fn define(&self, _vm_id: &str, _definition: &Path, _replace: bool) -> Result<()> {
+        refuse()
+    }
+
+    fn prepare_instance_storage(
+        &self,
+        _paths: &crate::config::VirtumPaths,
+        _base_image: &Path,
+        _instance_dir: &Path,
+        _disk: &Path,
+        _seed: &Path,
+        _shares: bool,
+    ) -> Result<()> {
+        refuse()
+    }
+
+    fn start_failure_hint(&self, _paths: &crate::config::VirtumPaths) -> String {
+        String::new()
+    }
+
+    fn check_shares(&self, _mounts: &[crate::mounts::ResolvedMount]) -> Result<()> {
+        refuse()
+    }
+
+    fn prepare_shares(
+        &self,
+        _instance_dir: &Path,
+        _mounts: &mut [crate::mounts::ResolvedMount],
+    ) -> Result<()> {
+        refuse()
+    }
+
+    fn teardown_shares(&self, _instance_dir: &Path) {}
+
+    fn start_port_forwards(
+        &self,
+        _instance_dir: &Path,
+        _guest_ip: &str,
+        _forwards: &[crate::port_forward::PortForward],
+        _bind: crate::port_forward::PortBind,
+    ) -> Result<()> {
+        refuse()
+    }
+
+    fn stop_port_forwards(&self, _instance_dir: &Path) {}
 }

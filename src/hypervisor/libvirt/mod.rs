@@ -6,11 +6,16 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
+use super::{
+    Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Nic, Resources, VmSpec, VmState,
+};
+use crate::config::VirtumPaths;
 use crate::disk::DiskSize;
 use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
+use crate::mounts::{self, ResolvedMount};
+use crate::port_forward::{self, PortBind, PortForward};
 use crate::snapshot::DiskInfo;
 use crate::virtumfile::Virtumfile;
 use crate::{libvirt, ownership, tr};
@@ -218,6 +223,142 @@ impl Hypervisor for Libvirt {
 
     fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf> {
         disk::build_cloud_init_iso(instance_dir)
+    }
+
+    fn write_definition(&self, instance_dir: &Path, spec: &VmSpec) -> Result<PathBuf> {
+        let domain = libvirt::DomainSpec {
+            vm_id: &spec.vm_id,
+            ram_mb: spec.ram_mb,
+            vcpus: spec.vcpus,
+            disk_path: &spec.disk,
+            iso_path: &spec.seed,
+            nics: spec
+                .nics
+                .iter()
+                .map(|nic| match nic {
+                    Nic::Network { name } => libvirt::VmNic::LibvirtNetwork { name: name.clone() },
+                    Nic::Bridge { host_interface } => libvirt::VmNic::MacvtapBridge {
+                        host_interface: host_interface.clone(),
+                    },
+                })
+                .collect(),
+            nic_mac: spec.mac.clone(),
+            filesystems: spec
+                .shares
+                .iter()
+                .map(|share| libvirt::VirtiofsSpec {
+                    tag: share.tag.clone(),
+                    socket_path: share.socket.clone(),
+                })
+                .collect(),
+        };
+        libvirt::write_domain_xml(instance_dir, &domain)
+    }
+
+    fn refresh_definition(
+        &self,
+        instance_dir: &Path,
+        vm_id: &str,
+        network: NetworkArgs<'_>,
+    ) -> Result<Definition> {
+        let path = libvirt::refresh_domain_xml(
+            instance_dir,
+            vm_id,
+            network.network,
+            network.bridge_interface,
+        )?;
+        let mac = libvirt::parse_mac_address_from_xml(&std::fs::read_to_string(&path)?);
+        Ok(Definition { path, mac })
+    }
+
+    fn stored_networks(
+        &self,
+        instance_dir: &Path,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        let xml_path = instance_dir.join("config.xml");
+        if !xml_path.is_file() {
+            return Ok(None);
+        }
+        let xml = std::fs::read_to_string(&xml_path).with_context(
+            || tr!(fr: "Impossible de lire {}", en: "Cannot read {}", xml_path.display()),
+        )?;
+        let nics = libvirt::parse_nics_from_xml(&xml);
+        let network = nics.iter().find_map(|nic| match nic {
+            libvirt::VmNic::LibvirtNetwork { name } => Some(name.clone()),
+            libvirt::VmNic::MacvtapBridge { .. } => None,
+        });
+        let bridge = nics.iter().find_map(|nic| match nic {
+            libvirt::VmNic::MacvtapBridge { host_interface } => Some(host_interface.clone()),
+            libvirt::VmNic::LibvirtNetwork { .. } => None,
+        });
+        Ok(Some((network, bridge)))
+    }
+
+    fn define(&self, vm_id: &str, definition: &Path, replace: bool) -> Result<()> {
+        if replace {
+            libvirt::define_or_replace_domain(vm_id, definition)
+        } else {
+            libvirt::define_domain(definition)
+        }
+    }
+
+    fn prepare_instance_storage(
+        &self,
+        paths: &VirtumPaths,
+        base_image: &Path,
+        instance_dir: &Path,
+        disk: &Path,
+        seed: &Path,
+        shares: bool,
+    ) -> Result<()> {
+        crate::libvirt_access::prepare_storage_for_system_qemu(
+            paths,
+            base_image,
+            instance_dir,
+            disk,
+            seed,
+        )?;
+        if shares {
+            crate::libvirt_access::refresh_virtiofs_sockets_in_dir(instance_dir)?;
+        }
+        Ok(())
+    }
+
+    fn start_failure_hint(&self, paths: &VirtumPaths) -> String {
+        crate::libvirt_access::permission_denied_hint(paths)
+    }
+
+    fn check_shares(&self, mounts: &[ResolvedMount]) -> Result<()> {
+        if mounts.is_empty() {
+            return Ok(());
+        }
+        let virtiofsd = mounts::ensure_virtiofsd_usable()?;
+        if let Some(ro) = mounts.iter().find(|m| m.read_only) {
+            mounts::ensure_read_only_possible(&virtiofsd, &ro.name)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_shares(&self, instance_dir: &Path, mounts: &mut [ResolvedMount]) -> Result<()> {
+        mounts::ensure_virtiofs_servers(instance_dir, mounts)
+    }
+
+    fn teardown_shares(&self, instance_dir: &Path) {
+        mounts::teardown_virtiofs(instance_dir)
+    }
+
+    fn start_port_forwards(
+        &self,
+        instance_dir: &Path,
+        guest_ip: &str,
+        forwards: &[PortForward],
+        bind: PortBind,
+    ) -> Result<()> {
+        port_forward::start_instance_proxies(instance_dir, guest_ip, forwards, bind)
+    }
+
+    fn stop_port_forwards(&self, instance_dir: &Path) {
+        port_forward::stop_instance_proxies(instance_dir)
     }
 }
 

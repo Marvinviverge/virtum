@@ -842,7 +842,7 @@ async fn apply_machine(
 
     // Même nom de domaine qu'une VM d'un autre Virtum : ne rien arrêter ni redéfinir.
     hypervisor::current().ensure_ours(vm_id, &instance_dir)?;
-    port_forward::stop_instance_proxies(&instance_dir);
+    hypervisor::current().stop_port_forwards(&instance_dir);
 
     if (needs_stop || ip_renew) && was_running {
         eprintln!(
@@ -1018,7 +1018,7 @@ async fn apply_machine(
             .context(tr!(fr: "metadata pour socat", en: "metadata for socat"))?;
         if let Some(ref ip) = inst.ip {
             if hypervisor::current().is_active(vm_id) {
-                port_forward::start_instance_proxies(
+                hypervisor::current().start_port_forwards(
                     &instance_dir,
                     ip,
                     &desired_ports,
@@ -1185,7 +1185,7 @@ async fn apply_mounts_add(
         })
         .collect();
     mounts::ensure_not_nested_across_instances(paths, &new, &vf_dir).await?;
-    mounts::ensure_virtiofs_servers(&instance_dir, &mut state)?;
+    hypervisor::current().prepare_shares(&instance_dir, &mut state)?;
 
     let net_cfg = virtumfile::resolve_machine_network(lab, &md.machine_name, lab_net)?;
     hypervisor::current().set_resources(
