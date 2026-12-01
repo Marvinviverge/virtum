@@ -11,9 +11,14 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Result};
 
-use super::{Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmState};
+use super::{
+    Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Nic, Resources, VmSpec, VmState,
+};
+use crate::config::VirtumPaths;
 use crate::disk::DiskSize;
 use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
+use crate::mounts::ResolvedMount;
+use crate::port_forward::{PortBind, PortForward};
 use crate::snapshot::{DiskInfo, DiskSnapshot};
 use crate::virtumfile::Virtumfile;
 
@@ -76,6 +81,12 @@ pub(crate) struct FakeHypervisor {
     leases: Mutex<BTreeMap<String, Vec<DhcpLease>>>,
     hosts: Mutex<BTreeMap<String, Vec<DhcpHost>>>,
     disks: Mutex<BTreeMap<PathBuf, FakeDisk>>,
+    /// Définitions écrites, par dossier d'instance.
+    definitions: Mutex<BTreeMap<PathBuf, VmSpec>>,
+    /// Partages refusés par l'hôte (comme virtiofsd absent).
+    shares_refused: Mutex<bool>,
+    /// Redirections actives, par dossier d'instance : adresse de la VM et ports.
+    forwards: Mutex<BTreeMap<PathBuf, (String, Vec<PortForward>)>>,
     /// Opérations reçues, dans l'ordre (`"kill vm-1"`…), pour vérifier l'orchestration.
     calls: Mutex<Vec<String>>,
 }
@@ -150,6 +161,18 @@ impl FakeHypervisor {
             Some(disk) => f(disk),
             None => bail!("fake: disque inconnu {}", path.display()), // i18n-ok : tests seulement
         }
+    }
+
+    pub(crate) fn definition(&self, instance_dir: &Path) -> Option<VmSpec> {
+        self.definitions.lock().unwrap().get(instance_dir).cloned()
+    }
+
+    pub(crate) fn refuse_shares(&self) {
+        *self.shares_refused.lock().unwrap() = true;
+    }
+
+    pub(crate) fn forwards_of(&self, instance_dir: &Path) -> Option<(String, Vec<PortForward>)> {
+        self.forwards.lock().unwrap().get(instance_dir).cloned()
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -481,5 +504,131 @@ impl Hypervisor for FakeHypervisor {
     fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf> {
         self.record(format!("build_seed {}", instance_dir.display()));
         Ok(instance_dir.join("cloud-init.iso"))
+    }
+
+    fn write_definition(&self, instance_dir: &Path, spec: &VmSpec) -> Result<PathBuf> {
+        self.record(format!("write_definition {}", spec.vm_id));
+        self.definitions
+            .lock()
+            .unwrap()
+            .insert(instance_dir.to_path_buf(), spec.clone());
+        Ok(instance_dir.join("config.xml"))
+    }
+
+    fn refresh_definition(
+        &self,
+        instance_dir: &Path,
+        vm_id: &str,
+        network: NetworkArgs<'_>,
+    ) -> Result<Definition> {
+        self.record(format!("refresh_definition {vm_id}"));
+        let mut definitions = self.definitions.lock().unwrap();
+        let Some(spec) = definitions.get_mut(instance_dir) else {
+            bail!("fake: pas de définition pour {vm_id}"); // i18n-ok : tests seulement
+        };
+        let mut nics = Vec::new();
+        if let Some(name) = network.network {
+            nics.push(Nic::Network {
+                name: name.to_string(),
+            });
+        }
+        if let Some(iface) = network.bridge_interface {
+            nics.push(Nic::Bridge {
+                host_interface: iface.to_string(),
+            });
+        }
+        if !nics.is_empty() {
+            spec.nics = nics;
+        }
+        Ok(Definition {
+            path: instance_dir.join("config.xml"),
+            mac: spec.mac.clone(),
+        })
+    }
+
+    fn stored_networks(
+        &self,
+        instance_dir: &Path,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        Ok(self.definition(instance_dir).map(|spec| {
+            let network = spec.nics.iter().find_map(|nic| match nic {
+                Nic::Network { name } => Some(name.clone()),
+                Nic::Bridge { .. } => None,
+            });
+            let bridge = spec.nics.iter().find_map(|nic| match nic {
+                Nic::Bridge { host_interface } => Some(host_interface.clone()),
+                Nic::Network { .. } => None,
+            });
+            (network, bridge)
+        }))
+    }
+
+    fn define(&self, vm_id: &str, _definition: &Path, replace: bool) -> Result<()> {
+        self.record(format!("define {vm_id} replace={replace}"));
+        let mut vms = self.vms.lock().unwrap();
+        if vms.contains_key(vm_id) && !replace {
+            bail!("fake: {vm_id} déjà définie"); // i18n-ok : tests seulement
+        }
+        vms.insert(vm_id.to_string(), FakeVm::new(VmState::ShutOff));
+        Ok(())
+    }
+
+    fn prepare_instance_storage(
+        &self,
+        _paths: &VirtumPaths,
+        _base_image: &Path,
+        instance_dir: &Path,
+        _disk: &Path,
+        _seed: &Path,
+        shares: bool,
+    ) -> Result<()> {
+        self.record(format!(
+            "prepare_instance_storage {} shares={shares}",
+            instance_dir.display()
+        ));
+        Ok(())
+    }
+
+    fn start_failure_hint(&self, _paths: &VirtumPaths) -> String {
+        "fake: droits".to_string() // i18n-ok : tests seulement
+    }
+
+    fn check_shares(&self, mounts: &[ResolvedMount]) -> Result<()> {
+        if !mounts.is_empty() && *self.shares_refused.lock().unwrap() {
+            bail!("fake: partages impossibles"); // i18n-ok : tests seulement
+        }
+        Ok(())
+    }
+
+    fn prepare_shares(&self, instance_dir: &Path, mounts: &mut [ResolvedMount]) -> Result<()> {
+        self.record(format!("prepare_shares {}", mounts.len()));
+        for mount in mounts.iter_mut() {
+            mount.socket_path = crate::mounts::socket_path_for(instance_dir, &mount.name);
+        }
+        Ok(())
+    }
+
+    fn teardown_shares(&self, instance_dir: &Path) {
+        self.record(format!("teardown_shares {}", instance_dir.display()));
+    }
+
+    fn start_port_forwards(
+        &self,
+        instance_dir: &Path,
+        guest_ip: &str,
+        forwards: &[PortForward],
+        _bind: PortBind,
+    ) -> Result<()> {
+        self.record(format!("start_port_forwards {guest_ip} {}", forwards.len()));
+        self.forwards.lock().unwrap().insert(
+            instance_dir.to_path_buf(),
+            (guest_ip.to_string(), forwards.to_vec()),
+        );
+        Ok(())
+    }
+
+    fn stop_port_forwards(&self, instance_dir: &Path) {
+        self.record(format!("stop_port_forwards {}", instance_dir.display()));
+        self.forwards.lock().unwrap().remove(instance_dir);
     }
 }

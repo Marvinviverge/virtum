@@ -893,7 +893,12 @@ async fn resume_lab_machine(
                 en: "Machine '{machine_name}' already running (IP: {ip})."
             );
             if !spec_ports.is_empty() && ip != "-" {
-                port_forward::start_instance_proxies(instance_dir, ip, spec_ports, port_bind)?;
+                hypervisor::current().start_port_forwards(
+                    instance_dir,
+                    ip,
+                    spec_ports,
+                    port_bind,
+                )?;
             }
             port_forward::print_forward_lines(spec_ports, port_bind);
             crate::vout!("  SSH:      virtum shell {reference}"); // i18n-ok : identique en anglais

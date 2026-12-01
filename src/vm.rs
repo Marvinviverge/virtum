@@ -13,14 +13,9 @@ use crate::cli::{RunArgs, RunNetworkMode};
 use crate::cloud_init::{write_meta_data, write_user_data};
 use crate::config::{self, VirtumPaths};
 use crate::disk::{format_virtual_size_label, parse_disk_size, plan_disk_size};
-use crate::hypervisor::{self, IpLookup, VmState};
+use crate::hypervisor::{self, IpLookup, NetworkArgs, Nic, ShareSpec, VmSpec, VmState};
 use crate::images::{ensure_image, resolve_image};
 use crate::lab_network;
-use crate::libvirt::{
-    self, define_domain, define_or_replace_domain, write_domain_xml, DomainSpec, VirtiofsSpec,
-    VmNic,
-};
-use crate::libvirt_access;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::mounts::{self, ResolvedMount};
 use crate::port_forward::{self, PortForward};
@@ -244,12 +239,7 @@ pub async fn launch_vm_inner(
     retain_vm_on_error: &mut bool,
 ) -> Result<()> {
     // Partages demandés mais virtiofsd inutilisable : refus net avant de créer quoi que ce soit.
-    if !config.resolved_mounts.is_empty() {
-        let virtiofsd = mounts::ensure_virtiofsd_usable()?;
-        if let Some(ro) = config.resolved_mounts.iter().find(|m| m.read_only) {
-            mounts::ensure_read_only_possible(&virtiofsd, &ro.name)?;
-        }
-    }
+    hypervisor::current().check_shares(&config.resolved_mounts)?;
     prepare_new_instance_dir(instance_dir)?;
 
     let image = resolve_image(&config.os, &paths.images)?;
@@ -268,7 +258,7 @@ pub async fn launch_vm_inner(
 
     let mut resolved_mounts = config.resolved_mounts.clone();
     if !resolved_mounts.is_empty() {
-        mounts::ensure_virtiofs_servers(instance_dir, &mut resolved_mounts)?;
+        hypervisor::current().prepare_shares(instance_dir, &mut resolved_mounts)?;
     }
 
     // qemu-guest-agent seulement avec une carte bridge (IP introuvable par les baux DHCP).
@@ -302,16 +292,14 @@ pub async fn launch_vm_inner(
     hypervisor::current().build_seed(instance_dir)?;
     let iso_path = instance_dir.join("cloud-init.iso");
 
-    libvirt_access::prepare_storage_for_system_qemu(
+    hypervisor::current().prepare_instance_storage(
         paths,
         &base_image,
         instance_dir,
         &disk_path,
         &iso_path,
+        !resolved_mounts.is_empty(),
     )?;
-    if !resolved_mounts.is_empty() {
-        libvirt_access::refresh_virtiofs_sockets_in_dir(instance_dir)?;
-    }
 
     if !config.port_forwards.is_empty() {
         port_forward::ensure_ports_available(&config.port_forwards, config.port_bind)?;
@@ -320,7 +308,7 @@ pub async fn launch_vm_inner(
     }
 
     let network_attach = resolve_network_attach(config)?;
-    let mut spec = build_domain_spec(
+    let mut spec = build_vm_spec(
         instance_dir,
         vm_id,
         config.ram,
@@ -330,27 +318,31 @@ pub async fn launch_vm_inner(
         &network_attach,
         &resolved_mounts,
     );
-    if spec.nic_mac.is_none() {
-        spec.nic_mac = config.nic_mac.clone();
+    if spec.mac.is_none() {
+        spec.mac = config.nic_mac.clone();
     }
-    let xml_path = write_domain_xml(instance_dir, &spec)?;
+    let xml_path = hypervisor::current().write_definition(instance_dir, &spec)?;
 
-    define_domain(&xml_path).with_context(|| {
-        tr!(
-            fr: "virsh define a échoué pour {vm_id}. \
-             Vérifiez libvirt avec virtum doctor.",
-            en: "virsh define failed for {vm_id}. \
-             Check libvirt with virtum doctor."
-        )
-    })?;
-
-    if !resolved_mounts.is_empty() {
-        mounts::ensure_virtiofs_servers(instance_dir, &mut resolved_mounts).with_context(|| {
+    hypervisor::current()
+        .define(vm_id, &xml_path, false)
+        .with_context(|| {
             tr!(
-                fr: "virtiofsd n'est plus joignable avant virsh start (socket orphelin ?)",
-                en: "virtiofsd is no longer reachable before virsh start (orphaned socket?)"
+                fr: "virsh define a échoué pour {vm_id}. \
+                 Vérifiez libvirt avec virtum doctor.",
+                en: "virsh define failed for {vm_id}. \
+                 Check libvirt with virtum doctor."
             )
         })?;
+
+    if !resolved_mounts.is_empty() {
+        hypervisor::current()
+            .prepare_shares(instance_dir, &mut resolved_mounts)
+            .with_context(|| {
+                tr!(
+                    fr: "virtiofsd n'est plus joignable avant virsh start (socket orphelin ?)",
+                    en: "virtiofsd is no longer reachable before virsh start (orphaned socket?)"
+                )
+            })?;
     }
 
     let hv = hypervisor::current();
@@ -362,7 +354,7 @@ pub async fn launch_vm_inner(
         tr!(
             fr: "virsh start a échoué pour {vm_id}.\n{}",
             en: "virsh start failed for {vm_id}.\n{}",
-            libvirt_access::permission_denied_hint(paths)
+            hv.start_failure_hint(paths)
         )
     })?;
 
@@ -549,7 +541,7 @@ pub async fn launch_vm_inner(
     metadata::upsert_instance(&paths.metadata, instance).await?;
 
     if !config.port_forwards.is_empty() {
-        port_forward::start_instance_proxies(
+        hypervisor::current().start_port_forwards(
             instance_dir,
             &ip,
             &config.port_forwards,
@@ -557,11 +549,13 @@ pub async fn launch_vm_inner(
         )?;
     }
 
-    if let Err(err) = libvirt::refresh_domain_xml(
+    if let Err(err) = hypervisor::current().refresh_definition(
         instance_dir,
         vm_id,
-        config.libvirt_network.as_deref(),
-        config.bridge_host_interface.as_deref(),
+        NetworkArgs {
+            network: config.libvirt_network.as_deref(),
+            bridge_interface: config.bridge_host_interface.as_deref(),
+        },
     ) {
         crate::verr!(
             fr: "Avertissement: impossible d'enregistrer la MAC dans config.xml: {err:#}",
@@ -704,51 +698,49 @@ fn resolve_network_attach(config: &VmLaunchConfig) -> Result<NetworkAttach> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_domain_spec<'a>(
+fn build_vm_spec(
     instance_dir: &Path,
-    vm_id: &'a str,
+    vm_id: &str,
     ram_mb: u32,
     vcpus: u32,
-    disk_path: &'a Path,
-    iso_path: &'a Path,
+    disk_path: &Path,
+    iso_path: &Path,
     attach: &NetworkAttach,
     resolved_mounts: &[ResolvedMount],
-) -> DomainSpec<'a> {
+) -> VmSpec {
     let nics = match attach {
-        NetworkAttach::LibvirtNetwork { name } => {
-            vec![VmNic::LibvirtNetwork { name: name.clone() }]
-        }
-        NetworkAttach::MacvtapBridge { host_interface } => vec![VmNic::MacvtapBridge {
+        NetworkAttach::LibvirtNetwork { name } => vec![Nic::Network { name: name.clone() }],
+        NetworkAttach::MacvtapBridge { host_interface } => vec![Nic::Bridge {
             host_interface: host_interface.clone(),
         }],
         NetworkAttach::LabAndBridge {
             lab_network,
             host_interface,
         } => vec![
-            VmNic::LibvirtNetwork {
+            Nic::Network {
                 name: lab_network.clone(),
             },
-            VmNic::MacvtapBridge {
+            Nic::Bridge {
                 host_interface: host_interface.clone(),
             },
         ],
     };
-    let filesystems = resolved_mounts
+    let shares = resolved_mounts
         .iter()
-        .map(|m| VirtiofsSpec {
+        .map(|m| ShareSpec {
             tag: m.name.clone(),
-            socket_path: m.socket_path.clone(),
+            socket: m.socket_path.clone(),
         })
         .collect();
-    DomainSpec {
-        vm_id,
+    VmSpec {
+        vm_id: vm_id.to_string(),
         ram_mb,
         vcpus,
-        disk_path,
-        iso_path,
+        disk: disk_path.to_path_buf(),
+        seed: iso_path.to_path_buf(),
         nics,
-        nic_mac: hypervisor::current().nic_mac(instance_dir, vm_id),
-        filesystems,
+        mac: hypervisor::current().nic_mac(instance_dir, vm_id),
+        shares,
     }
 }
 
@@ -1174,17 +1166,19 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
                  The virtiofs shares may be incomplete."
             );
         }
-    } else if let Err(err) = mounts::ensure_virtiofs_servers(&instance_dir, &mut mount_state) {
+    } else if let Err(err) = hypervisor::current().prepare_shares(&instance_dir, &mut mount_state) {
         crate::verr!(fr: "Avertissement: virtiofsd : {err:#}", en: "Warning: virtiofsd: {err:#}");
     }
-    let xml_path = libvirt::refresh_domain_xml(
+    let definition = hypervisor::current().refresh_definition(
         &instance_dir,
         &vm_id,
-        libvirt_network.as_deref(),
-        bridge_iface.as_deref(),
+        NetworkArgs {
+            network: libvirt_network.as_deref(),
+            bridge_interface: bridge_iface.as_deref(),
+        },
     )?;
-    if let Some(ref mac) = libvirt::parse_mac_address_from_xml(&std::fs::read_to_string(&xml_path)?)
-    {
+    let xml_path = definition.path;
+    if let Some(ref mac) = definition.mac {
         crate::verr!(fr: "  Interface MAC conservée : {mac}", en: "  Interface MAC kept: {mac}");
     }
     for path in [&disk_path, &iso_path, &xml_path] {
@@ -1203,23 +1197,26 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
     // une image plus ancienne continue d'utiliser la sienne (rien n'est re-téléchargé).
     let base_image = existing_base_image(&disk_path)?;
 
-    libvirt_access::prepare_storage_for_system_qemu(
+    hypervisor::current().prepare_instance_storage(
         &paths,
         &base_image,
         &instance_dir,
         &disk_path,
         &iso_path,
+        false,
     )?;
 
-    define_or_replace_domain(&vm_id, &xml_path).with_context(|| {
-        tr!(
-            fr: "virsh define a échoué pour {vm_id}. \
-             Vérifiez {} et virtum doctor.",
-            en: "virsh define failed for {vm_id}. \
-             Check {} and virtum doctor.",
-            xml_path.display()
-        )
-    })?;
+    hypervisor::current()
+        .define(&vm_id, &xml_path, true)
+        .with_context(|| {
+            tr!(
+                fr: "virsh define a échoué pour {vm_id}. \
+                 Vérifiez {} et virtum doctor.",
+                en: "virsh define failed for {vm_id}. \
+                 Check {} and virtum doctor.",
+                xml_path.display()
+            )
+        })?;
 
     let network_attach =
         network_attach_from_resume(libvirt_network.as_deref(), bridge_iface.as_deref())?;
@@ -1232,7 +1229,7 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
         tr!(
             fr: "virsh start a échoué pour {vm_id}.\n{}",
             en: "virsh start failed for {vm_id}.\n{}",
-            libvirt_access::permission_denied_hint(&paths)
+            hv.start_failure_hint(&paths)
         )
     })?;
 
@@ -1349,7 +1346,7 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
     if let Some(ref forwards) = forwards_snapshot {
         let metadata = metadata::load_metadata(&paths.metadata).await?;
         port_forward::ensure_ports_not_in_metadata(&metadata, Some(&vm_id), forwards)?;
-        port_forward::start_instance_proxies(&instance_dir, &ip, forwards, port_bind)?;
+        hypervisor::current().start_port_forwards(&instance_dir, &ip, forwards, port_bind)?;
     }
 
     crate::vout!(fr: "VM démarrée: {vm_id}", en: "VM started: {vm_id}");
@@ -1370,20 +1367,7 @@ fn resolve_instance_network_for_refresh(
     instance_dir: &Path,
     instance: &Instance,
 ) -> Result<(Option<String>, Option<String>)> {
-    let xml_path = instance_dir.join("config.xml");
-    if xml_path.is_file() {
-        let xml = std::fs::read_to_string(&xml_path).with_context(
-            || tr!(fr: "Impossible de lire {}", en: "Cannot read {}", xml_path.display()),
-        )?;
-        let nics = libvirt::parse_nics_from_xml(&xml);
-        let lab_net = nics.iter().find_map(|nic| match nic {
-            VmNic::LibvirtNetwork { name } => Some(name.clone()),
-            VmNic::MacvtapBridge { .. } => None,
-        });
-        let bridge = nics.iter().find_map(|nic| match nic {
-            VmNic::MacvtapBridge { host_interface } => Some(host_interface.clone()),
-            VmNic::LibvirtNetwork { .. } => None,
-        });
+    if let Some((lab_net, bridge)) = hypervisor::current().stored_networks(instance_dir)? {
         if lab_net.is_some() || bridge.is_some() {
             return Ok((lab_net, bridge));
         }
@@ -1458,7 +1442,7 @@ pub async fn stop_vm_async(reference: &str) -> Result<()> {
     }
 
     let instance_dir = paths.instances.join(&vm_id);
-    port_forward::stop_instance_proxies(&instance_dir);
+    hypervisor::current().stop_port_forwards(&instance_dir);
 
     instance.status = InstanceStatus::Stopped;
     if hv.exists(&vm_id) {
@@ -1481,7 +1465,7 @@ pub async fn kill_vm_async(reference: &str) -> Result<()> {
     hv.kill(&vm_id).with_context(
         || tr!(fr: "virsh destroy a échoué pour {vm_id}", en: "virsh destroy failed for {vm_id}"),
     )?;
-    port_forward::stop_instance_proxies(&paths.instances.join(&vm_id));
+    hypervisor::current().stop_port_forwards(&paths.instances.join(&vm_id));
 
     instance.status = InstanceStatus::Stopped;
     if hv.exists(&vm_id) {
@@ -1514,7 +1498,7 @@ pub async fn destroy_vm_async(reference: &str, purge_mounts: bool) -> Result<()>
         );
     }
 
-    port_forward::stop_instance_proxies(&instance_dir);
+    hypervisor::current().stop_port_forwards(&instance_dir);
 
     // Réservation `ip:` du lab : sinon l'adresse resterait bloquée pour cette MAC.
     // Lue avant l'undefine (la MAC vient de config.xml ou du domaine).
@@ -1562,7 +1546,7 @@ pub async fn destroy_vm_async(reference: &str, purge_mounts: bool) -> Result<()>
     }
 
     if instance_dir.exists() {
-        mounts::teardown_virtiofs(&instance_dir);
+        hypervisor::current().teardown_shares(&instance_dir);
         fs::remove_dir_all(&instance_dir)
             .await
             .with_context(|| tr!(fr: "Impossible de supprimer {}", en: "Cannot delete {}", instance_dir.display()))?;
@@ -1712,8 +1696,8 @@ pub async fn cleanup_failed_run(vm_id: &str, instance_dir: &Path) {
         fr: "Nettoyage après échec de virtum run pour '{vm_id}'…",
         en: "Cleaning up after the failed virtum run for '{vm_id}'…"
     );
-    mounts::teardown_virtiofs(instance_dir);
-    port_forward::stop_instance_proxies(instance_dir);
+    hypervisor::current().teardown_shares(instance_dir);
+    hypervisor::current().stop_port_forwards(instance_dir);
     let hv = hypervisor::current();
     if hv.exists(vm_id) {
         // Même nom de domaine qu'un autre Virtum du même libvirt : ne pas y toucher.
@@ -1753,6 +1737,120 @@ fn generate_vm_id() -> String {
 mod tests {
     use crate::hypervisor::fake::{FakeHypervisor, FakeVm};
     use crate::hypervisor::VmState;
+
+    fn mount(name: &str, read_only: bool) -> ResolvedMount {
+        ResolvedMount {
+            name: name.into(),
+            host: format!("./{name}"),
+            guest: format!("~/{name}"),
+            host_abs: PathBuf::from(format!("/srv/{name}")),
+            guest_path: format!("/home/virtum/{name}"),
+            socket_path: PathBuf::from(format!(
+                "/var/lib/virtum/instances/vm-1/virtiofs-{name}.sock"
+            )),
+            virtiofsd_pid: None,
+            virtumfile_dir: None,
+            read_only,
+        }
+    }
+
+    /// La description neutre d'une VM reprend ses cartes (lab puis LAN), ses partages et
+    /// la MAC déjà connue du moteur.
+    #[test]
+    fn vm_spec_lists_nics_shares_and_known_mac() {
+        let hv = FakeHypervisor::install();
+        let mut vm = FakeVm::new(VmState::ShutOff);
+        vm.mac = Some("52:54:00:aa:bb:cc".into());
+        hv.add_vm("vm-1", vm);
+        let attach = NetworkAttach::LabAndBridge {
+            lab_network: "virtum-lab-x".into(),
+            host_interface: "eth0".into(),
+        };
+        let dir = Path::new("/var/lib/virtum/instances/vm-1");
+        let spec = build_vm_spec(
+            dir,
+            "vm-1",
+            2048,
+            2,
+            &dir.join("disk.qcow2"),
+            &dir.join("cloud-init.iso"),
+            &attach,
+            &[mount("app", true)],
+        );
+        assert_eq!(
+            spec.nics,
+            vec![
+                Nic::Network {
+                    name: "virtum-lab-x".into()
+                },
+                Nic::Bridge {
+                    host_interface: "eth0".into()
+                }
+            ]
+        );
+        assert_eq!(spec.mac.as_deref(), Some("52:54:00:aa:bb:cc"));
+        assert_eq!(spec.shares[0].tag, "app");
+        assert_eq!(spec.shares[0].socket, dir.join("virtiofs-app.sock"));
+    }
+
+    /// Au redémarrage, les réseaux viennent de la définition enregistrée ; sans elle, du
+    /// lab de l'instance.
+    #[test]
+    fn restart_networks_come_from_the_stored_definition() {
+        let hv = FakeHypervisor::install();
+        let instance: Instance = serde_json::from_str(
+            r#"{"id":"vm-1","name":"web","os":"debian-13","status":"stopped","user":"virtum",
+                "hostname":"web","lab_name":"demo","created_at":"2026-12-01T09:00:00Z"}"#,
+        )
+        .unwrap();
+        let dir = Path::new("/var/lib/virtum/instances/vm-1");
+        assert_eq!(
+            resolve_instance_network_for_refresh(dir, &instance).unwrap(),
+            (Some("virtum-lab-demo".into()), None)
+        );
+        let spec = VmSpec {
+            vm_id: "vm-1".into(),
+            ram_mb: 1024,
+            vcpus: 1,
+            disk: dir.join("disk.qcow2"),
+            seed: dir.join("cloud-init.iso"),
+            nics: vec![Nic::Bridge {
+                host_interface: "enp3s0".into(),
+            }],
+            mac: None,
+            shares: vec![],
+        };
+        hypervisor::current().write_definition(dir, &spec).unwrap();
+        assert_eq!(
+            resolve_instance_network_for_refresh(dir, &instance).unwrap(),
+            (None, Some("enp3s0".into()))
+        );
+        assert!(hv.definition(dir).is_some());
+    }
+
+    /// Nettoyage après un `run` raté : la VM, ses partages et ses ports sont retirés si
+    /// elle est à cet état Virtum ; une VM d'un autre Virtum est laissée telle quelle.
+    #[tokio::test]
+    async fn failed_run_cleanup_spares_a_foreign_vm() {
+        let hv = FakeHypervisor::install();
+        let dir = crate::test_env::private_temp_dir("cleanup");
+        hv.add_vm("vm-ours", FakeVm::new(VmState::Running));
+        cleanup_failed_run("vm-ours", &dir).await;
+        assert!(!hypervisor::current().exists("vm-ours"));
+        assert!(!dir.exists(), "dossier d'instance supprimé");
+        let calls = hv.calls();
+        assert!(calls.iter().any(|c| c.starts_with("teardown_shares")));
+        assert!(calls.iter().any(|c| c.starts_with("stop_port_forwards")));
+        assert!(calls.contains(&"kill vm-ours".to_string()));
+        assert!(calls.contains(&"remove vm-ours".to_string()));
+
+        let mut foreign = FakeVm::new(VmState::Running);
+        foreign.foreign_owner = Some("autre".into());
+        hv.add_vm("vm-foreign", foreign);
+        cleanup_failed_run("vm-foreign", &dir).await;
+        assert!(hypervisor::current().exists("vm-foreign"));
+        assert!(!hv.calls().contains(&"kill vm-foreign".to_string()));
+    }
 
     /// Le moteur propose ses adresses dans l'ordre ; Virtum garde la première utilisable
     /// (ni boucle locale, ni ancienne adresse SLIRP, ni `default` pour une carte LAN).
