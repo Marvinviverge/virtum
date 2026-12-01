@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use crate::command::{path_arg, run_command};
 use crate::mounts::ResolvedMount;
 use crate::ssh::GuestHostKey;
 use crate::tr;
@@ -285,42 +284,6 @@ pub fn write_meta_data(instance_dir: &Path, vm_id: &str, hostname: &str) -> Resu
     Ok(path)
 }
 
-/// Builds `cloud-init.iso` via `cloud-localds` (user-data and meta-data kept for debug).
-pub fn build_cloud_init_iso(instance_dir: &Path) -> Result<PathBuf> {
-    let user_data = instance_dir.join("user-data");
-    let meta_data = instance_dir.join("meta-data");
-    let iso_path = instance_dir.join("cloud-init.iso");
-
-    for path in [&user_data, &meta_data] {
-        if !path.is_file() {
-            let path = path.display();
-            anyhow::bail!(tr!(
-                fr: "Fichier cloud-init manquant: {path}. \
-                     Générez user-data et meta-data d'abord.",
-                en: "Missing cloud-init file: {path}. \
-                     Generate user-data and meta-data first."
-            ));
-        }
-    }
-
-    run_command(
-        "cloud-localds",
-        &[
-            path_arg(&iso_path)?,
-            path_arg(&user_data)?,
-            path_arg(&meta_data)?,
-        ],
-    )
-    .map_err(|err| {
-        err.context(tr!(
-            fr: "cloud-localds a échoué. Installez cloud-image-utils ou exécutez `virtum doctor`.",
-            en: "cloud-localds failed. Install cloud-image-utils or run `virtum doctor`."
-        ))
-    })?;
-
-    Ok(iso_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,46 +486,6 @@ mod tests {
         assert!(validate_cloud_init_user("bad user").is_err());
         assert!(validate_cloud_init_hostname("host\nname").is_err());
         assert!(validate_cloud_init_vm_id("vm;id").is_err());
-    }
-
-    fn cloud_localds_available() -> bool {
-        std::process::Command::new("cloud-localds")
-            .arg("--help")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-    }
-
-    #[test]
-    fn build_cloud_init_iso_requires_cloud_localds() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-iso-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        write_user_data(
-            &dir,
-            GuestUser {
-                name: "virtum",
-                ids: None,
-            },
-            "ssh-ed25519 AAAATEST virtum",
-            false,
-            false,
-            &[],
-            None,
-        )
-        .unwrap();
-        write_meta_data(&dir, "vm-test", "vm-test").unwrap();
-
-        let result = build_cloud_init_iso(&dir);
-        if cloud_localds_available() {
-            assert!(result.is_ok());
-            assert!(dir.join("cloud-init.iso").is_file());
-        } else {
-            assert!(result.is_err());
-        }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

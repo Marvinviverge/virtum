@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 use crate::config::{self, VirtumPaths};
-use crate::disk::{format_virtual_size_label, image_virtual_size_bytes};
+use crate::disk::format_virtual_size_label;
 use crate::hypervisor;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::port_forward;
@@ -150,7 +150,8 @@ fn disk_size_from_path(disk_path: &Path) -> Option<String> {
     if !disk_path.is_file() {
         return None;
     }
-    image_virtual_size_bytes(disk_path)
+    hypervisor::current()
+        .disk_size(disk_path)
         .ok()
         .map(format_virtual_size_label)
 }

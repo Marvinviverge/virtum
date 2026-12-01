@@ -9,18 +9,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
 
-use crate::command::{path_arg, run_command};
 use crate::config::{self, VirtumPaths};
-use crate::disk::{format_virtual_size_label, image_virtual_size_bytes, parse_disk_size};
+use crate::disk::{format_virtual_size_label, parse_disk_size};
+use crate::hypervisor;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::tr;
 use crate::virtumfile;
 use crate::vm;
 
-/// Préfixe des tags qcow2 posés par Virtum (les autres instantanés sont ignorés).
-const TAG_PREFIX: &str = "virtum-";
 /// En dessous, `create` avertit : les blocs réécrits après l'instantané sont conservés en double.
 const LOW_FREE_SPACE_BYTES: u64 = 10 << 30;
 const MAX_NAME_LEN: usize = 64;
@@ -33,11 +30,12 @@ pub struct DiskSnapshot {
     pub date_sec: i64,
 }
 
+/// Instantanés Virtum d'un disque et place qu'il occupe, lus par le moteur de VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DiskInfo {
-    snapshots: Vec<DiskSnapshot>,
+pub(crate) struct DiskInfo {
+    pub(crate) snapshots: Vec<DiskSnapshot>,
     /// Place occupée sur l'hôte (instantanés compris).
-    actual_size: u64,
+    pub(crate) actual_size: u64,
 }
 
 /// Nom d'instantané : lettres, chiffres, tiret, underscore (comme les noms de VM).
@@ -69,80 +67,9 @@ pub fn validate_snapshot_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn tag_for(name: &str) -> String {
-    format!("{TAG_PREFIX}{name}")
-}
-
-fn disk_info(disk_path: &Path) -> Result<DiskInfo> {
-    let output = run_command(
-        "qemu-img",
-        &["info", "-U", "--output=json", path_arg(disk_path)?],
-    )?;
-    parse_disk_info(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_disk_info(json: &str) -> Result<DiskInfo> {
-    let info: Value = serde_json::from_str(json).context(tr!(
-        fr: "Impossible de parser la sortie qemu-img info (JSON)",
-        en: "Cannot parse qemu-img info output (JSON)"
-    ))?;
-    let snapshots = info
-        .get("snapshots")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|s| {
-                    let name = s.get("name")?.as_str()?.strip_prefix(TAG_PREFIX)?;
-                    Some(DiskSnapshot {
-                        name: name.to_string(),
-                        date_sec: s.get("date-sec").and_then(Value::as_i64).unwrap_or(0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let actual_size = info.get("actual-size").and_then(Value::as_u64).unwrap_or(0);
-    Ok(DiskInfo {
-        snapshots,
-        actual_size,
-    })
-}
-
 /// Instantanés Virtum d'un disque (lecture seule, VM allumée possible).
 pub fn list_disk_snapshots(disk_path: &Path) -> Result<Vec<DiskSnapshot>> {
-    Ok(disk_info(disk_path)?.snapshots)
-}
-
-/// Le disque ne doit pas être ouvert par QEMU (VM arrêtée).
-pub fn create_disk_snapshot(disk_path: &Path, name: &str) -> Result<()> {
-    run_qemu_img_snapshot("-c", disk_path, name)
-}
-
-/// Le disque ne doit pas être ouvert par QEMU (VM arrêtée).
-pub fn delete_disk_snapshot(disk_path: &Path, name: &str) -> Result<()> {
-    run_qemu_img_snapshot("-d", disk_path, name)
-}
-
-/// Remet le disque (contenu et taille virtuelle) dans l'état de l'instantané. VM arrêtée.
-pub fn apply_disk_snapshot(disk_path: &Path, name: &str) -> Result<()> {
-    run_qemu_img_snapshot("-a", disk_path, name)
-}
-
-fn run_qemu_img_snapshot(flag: &str, disk_path: &Path, name: &str) -> Result<()> {
-    let tag = tag_for(name);
-    run_command(
-        "qemu-img",
-        &["snapshot", flag, tag.as_str(), path_arg(disk_path)?],
-    )
-    .with_context(|| {
-        tr!(
-            fr: "qemu-img snapshot {flag} {tag} a échoué sur {}",
-            en: "qemu-img snapshot {flag} {tag} failed on {}",
-            disk_path.display()
-        )
-    })?;
-    Ok(())
+    Ok(hypervisor::current().snapshot_info(disk_path)?.snapshots)
 }
 
 /// VM visée par une commande `snapshot`.
@@ -410,9 +337,9 @@ pub(crate) async fn create_async(
     with_vms_stopped(&refs, StopMode::Graceful, !no_restart, || {
         let mut done: Vec<&Target> = Vec::new();
         for target in &targets {
-            if let Err(err) = create_disk_snapshot(&target.disk, name) {
+            if let Err(err) = hypervisor::current().snapshot_create(&target.disk, name) {
                 for created in &done {
-                    let _ = delete_disk_snapshot(&created.disk, name);
+                    let _ = hypervisor::current().snapshot_delete(&created.disk, name);
                 }
                 return Err(err.context(tr!(
                     fr: "Instantané de '{}' impossible ; instantanés partiels annulés.",
@@ -485,7 +412,7 @@ async fn restore_async(
     let mut restored: Vec<(&Target, u64)> = Vec::new();
     let result = with_vms_stopped(&refs, StopMode::Force, !no_restart, || {
         for target in &targets {
-            if let Err(err) = apply_disk_snapshot(&target.disk, name) {
+            if let Err(err) = hypervisor::current().snapshot_apply(&target.disk, name) {
                 let done: Vec<&Target> = restored.iter().map(|(t, _)| *t).collect();
                 let done = if done.is_empty() {
                     tr!(fr: "aucune", en: "none")
@@ -506,7 +433,7 @@ async fn restore_async(
                     target.label()
                 )
             );
-            restored.push((target, image_virtual_size_bytes(&target.disk)?));
+            restored.push((target, hypervisor::current().disk_size(&target.disk)?));
         }
         Ok(())
     })
@@ -594,7 +521,7 @@ async fn remove_async(
 
     with_vms_stopped(&holders, StopMode::Graceful, !no_restart, || {
         for target in &holders {
-            delete_disk_snapshot(&target.disk, name)?;
+            hypervisor::current().snapshot_delete(&target.disk, name)?;
             eprintln!(
                 "{}",
                 tr!(
@@ -629,7 +556,10 @@ async fn list_async(vms: &[String], file: Option<PathBuf>) -> Result<()> {
 
     let mut per_disk = Vec::new();
     for target in &targets {
-        per_disk.push((target.label().to_string(), disk_info(&target.disk)?));
+        per_disk.push((
+            target.label().to_string(),
+            hypervisor::current().snapshot_info(&target.disk)?,
+        ));
     }
     print!("{}", format_listing(&per_disk));
     Ok(())
@@ -703,6 +633,32 @@ fn format_date(date_sec: i64) -> String {
 mod tests {
     use super::*;
 
+    /// Les instantanés listés et la place occupée viennent du moteur de VM.
+    #[test]
+    fn snapshots_are_read_from_the_hypervisor() {
+        use crate::hypervisor::fake::{FakeDisk, FakeHypervisor};
+        let hv = FakeHypervisor::install();
+        let disk = Path::new("/var/lib/virtum/instances/vm-1/disk.qcow2");
+        hv.add_disk(
+            disk,
+            FakeDisk {
+                size: 20 << 30,
+                ..FakeDisk::default()
+            },
+        );
+        assert!(list_disk_snapshots(disk).unwrap().is_empty());
+        let hvc = hypervisor::current();
+        hvc.snapshot_create(disk, "base").unwrap();
+        assert_eq!(list_disk_snapshots(disk).unwrap()[0].name, "base");
+        hvc.resize_disk(disk, &parse_disk_size("30G").unwrap())
+            .unwrap();
+        hvc.snapshot_apply(disk, "base").unwrap();
+        assert_eq!(hvc.disk_size(disk).unwrap(), 20 << 30);
+        hvc.snapshot_delete(disk, "base").unwrap();
+        assert!(list_disk_snapshots(disk).unwrap().is_empty());
+        assert!(hvc.snapshot_delete(disk, "base").is_err());
+    }
+
     #[test]
     fn disk_size_label_follows_restored_disk() {
         // apply a agrandi à 30G après l'instantané pris à 20G.
@@ -722,30 +678,6 @@ mod tests {
         assert!(validate_snapshot_name("a b").is_err());
         assert!(validate_snapshot_name("a/b").is_err());
         assert!(validate_snapshot_name(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn parse_disk_info_keeps_only_virtum_tags() {
-        let json = r#"{
-            "actual-size": 6241124352,
-            "snapshots": [
-                {"id": "1", "name": "virtum-avant-tls", "date-sec": 1793260800},
-                {"id": "2", "name": "manuel", "date-sec": 1793260900}
-            ]
-        }"#;
-        let info = parse_disk_info(json).unwrap();
-        assert_eq!(
-            info.snapshots,
-            vec![DiskSnapshot {
-                name: "avant-tls".into(),
-                date_sec: 1793260800
-            }]
-        );
-        assert_eq!(info.actual_size, 6241124352);
-        assert!(parse_disk_info(r#"{"actual-size": 1}"#)
-            .unwrap()
-            .snapshots
-            .is_empty());
     }
 
     #[test]
@@ -788,45 +720,5 @@ mod tests {
             },
         )]);
         assert!(empty.starts_with("Aucun instantané (app)."));
-    }
-
-    #[test]
-    fn disk_snapshot_create_list_delete_with_qemu_img() {
-        let dir = std::env::temp_dir().join(format!("virtum-snap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let disk = dir.join("disk.qcow2");
-        run_command(
-            "qemu-img",
-            &[
-                "create",
-                "-q",
-                "-f",
-                "qcow2",
-                path_arg(&disk).unwrap(),
-                "64M",
-            ],
-        )
-        .unwrap();
-
-        create_disk_snapshot(&disk, "base").unwrap();
-        let listed = list_disk_snapshots(&disk).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "base");
-        assert!(listed[0].date_sec > 0);
-
-        // Le retour à l'instantané remet aussi la taille d'avant un resize.
-        run_command(
-            "qemu-img",
-            &["resize", "-q", path_arg(&disk).unwrap(), "128M"],
-        )
-        .unwrap();
-        apply_disk_snapshot(&disk, "base").unwrap();
-        assert_eq!(image_virtual_size_bytes(&disk).unwrap(), 64 << 20);
-
-        delete_disk_snapshot(&disk, "base").unwrap();
-        assert!(list_disk_snapshots(&disk).unwrap().is_empty());
-        assert!(delete_disk_snapshot(&disk, "base").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

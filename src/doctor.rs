@@ -5,7 +5,6 @@ use std::process::Command;
 
 use crate::bridge_network;
 use crate::config;
-use crate::disk;
 use crate::libvirt;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::tr;
@@ -436,7 +435,7 @@ fn base_images_result(instances: &[Instance], instances_dir: &Path) -> CheckResu
             continue;
         }
         let label = instance.name.as_deref().unwrap_or(&instance.id);
-        match disk::backing_file(&disk_path) {
+        match crate::hypervisor::current().disk_base(&disk_path) {
             Ok(Some(base)) if !base.is_file() => {
                 let base = base.display();
                 broken.push(
@@ -856,7 +855,9 @@ mod tests {
             &["create", "-f", "qcow2", base.to_str().unwrap(), "1G"],
         )
         .unwrap();
-        disk::create_cow_disk(&base, &instance_dir.join("disk.qcow2"), None).unwrap();
+        crate::hypervisor::current()
+            .create_disk(&base, &instance_dir.join("disk.qcow2"), None)
+            .unwrap();
         let instance: Instance = serde_json::from_str(
             r#"{"id":"vm-test01","name":"app","os":"ubuntu-24.04","status":"stopped",
                 "user":"virtum","hostname":"app","created_at":"2026-10-29T09:00:00Z"}"#,
