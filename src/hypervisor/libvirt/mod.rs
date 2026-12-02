@@ -21,6 +21,7 @@ use crate::virtumfile::Virtumfile;
 use crate::{libvirt, ownership, tr};
 
 mod disk;
+mod doctor;
 
 pub(crate) struct Libvirt;
 
@@ -359,6 +360,22 @@ impl Hypervisor for Libvirt {
 
     fn stop_port_forwards(&self, instance_dir: &Path) {
         port_forward::stop_instance_proxies(instance_dir)
+    }
+
+    fn vm_names(&self) -> Result<Vec<String>> {
+        libvirt::list_domain_names()
+    }
+
+    fn doctor_tool_checks(&self) -> Vec<crate::doctor::CheckResult> {
+        doctor::tool_checks()
+    }
+
+    fn doctor_host_checks(&self, paths: &VirtumPaths) -> Vec<crate::doctor::CheckResult> {
+        doctor::host_checks(paths)
+    }
+
+    fn missing_tools(&self, ports: bool, create: bool) -> Vec<String> {
+        doctor::missing_tools(ports, create)
     }
 }
 

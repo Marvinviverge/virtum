@@ -3,7 +3,8 @@
 #   paquets : .deb et archive construits comme en release, contenu et glibc vérifiés ;
 #   scripts, docs : shellcheck, liens relatifs et ancres de la documentation ;
 #   vm : de vraies VM (KVM) sur Ubuntu 22.04 et 24.04 avec le .deb de la PR
-#        (scripts/ci-integration.sh).
+#        (scripts/ci-integration.sh) ;
+#   macos : Virtum compile sur macOS (couche hyperviseur, v1.5) ; aucun test ni aucune VM.
 # Les autres systèmes (Debian, Fedora, Arch, VM imbriquée) se valident avant chaque release
 # (protocole de validation des plateformes).
 name: CI
@@ -60,6 +61,28 @@ jobs:
             LANG="$locale" LC_ALL= LC_MESSAGES= TMPDIR="$(mktemp -d)" cargo test --locked
             echo "::endgroup::"
           done
+
+  # Le code propre à Linux reste derrière la couche hyperviseur : Virtum doit compiler sur
+  # macOS (moteur Unsupported). Les runners macOS de GitHub ne démarrent pas de VM : pas de
+  # tests ici, seulement la compilation et clippy.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy && rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Compilation
+        run: cargo build --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   dependencies:
     runs-on: ubuntu-24.04

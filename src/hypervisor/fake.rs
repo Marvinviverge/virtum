@@ -631,4 +631,20 @@ impl Hypervisor for FakeHypervisor {
         self.record(format!("stop_port_forwards {}", instance_dir.display()));
         self.forwards.lock().unwrap().remove(instance_dir);
     }
+
+    fn vm_names(&self) -> Result<Vec<String>> {
+        Ok(self.vms.lock().unwrap().keys().cloned().collect())
+    }
+
+    fn doctor_tool_checks(&self) -> Vec<crate::doctor::CheckResult> {
+        Vec::new()
+    }
+
+    fn doctor_host_checks(&self, _paths: &VirtumPaths) -> Vec<crate::doctor::CheckResult> {
+        Vec::new()
+    }
+
+    fn missing_tools(&self, _ports: bool, _create: bool) -> Vec<String> {
+        Vec::new()
+    }
 }
