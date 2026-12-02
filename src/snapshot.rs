@@ -260,7 +260,9 @@ fn free_space_bytes(dir: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
-    Some(stat.f_bavail * stat.f_frsize)
+    // Types propres au système : u64 sous Linux, f_bavail en u32 sous macOS.
+    #[allow(clippy::unnecessary_cast)]
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
 }
 
 fn warn_mounts_not_included(targets: &[Target]) {
