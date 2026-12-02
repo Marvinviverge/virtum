@@ -11,7 +11,7 @@
 //! démarrage au boot, les ressources (RAM, vCPU), le réseau des labs, les baux et
 //! réservations DHCP, la recherche de l'adresse IP d'une VM, les disques, les instantanés,
 //! les images de base et le disque d'amorçage cloud-init, la définition des VM, les
-//! dossiers partagés et les ports redirigés.
+//! dossiers partagés, les ports redirigés et le diagnostic de l'hôte (`virtum doctor`).
 //! `tests/hypervisor_boundary.rs` liste ce qui appelle encore libvirt directement.
 
 use std::net::Ipv4Addr;
@@ -21,6 +21,7 @@ use anyhow::Result;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(target_os = "linux")]
 mod libvirt;
 // Compilé aussi pour les tests : il reste vérifié sur Linux.
 #[cfg(any(test, not(target_os = "linux")))]
@@ -86,6 +87,8 @@ impl From<(u32, u32)> for Resources {
 }
 
 /// Réseaux d'une VM, quand sa définition est réécrite (`None` : garder l'existant).
+/// Hors de Linux, aucun moteur ne lit ces champs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NetworkArgs<'a> {
     /// Réseau virtuel (réseau d'un lab ou réseau par défaut).
@@ -94,7 +97,8 @@ pub(crate) struct NetworkArgs<'a> {
     pub bridge_interface: Option<&'a str>,
 }
 
-/// Où chercher l'adresse IP d'une VM.
+/// Où chercher l'adresse IP d'une VM. Hors de Linux, aucun moteur ne lit ces champs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum IpLookup<'a> {
     /// Carte sur un réseau virtuel (réseau d'un lab ou réseau par défaut).
@@ -380,6 +384,24 @@ pub(crate) trait Hypervisor: Sync {
 
     /// Arrête les redirections de l'instance (sans erreur s'il n'y en a pas).
     fn stop_port_forwards(&self, instance_dir: &Path);
+
+    // --- Diagnostic -----------------------------------------------------------------
+
+    /// Noms de toutes les VM connues du moteur (de Virtum ou non).
+    fn vm_names(&self) -> Result<Vec<String>>;
+
+    /// Outils du moteur (`virtum doctor`, avant le contrôle de `ssh`).
+    fn doctor_tool_checks(&self) -> Vec<crate::doctor::CheckResult>;
+
+    /// Hôte et moteur (`virtum doctor`, après le contrôle de `ssh`).
+    fn doctor_host_checks(
+        &self,
+        paths: &crate::config::VirtumPaths,
+    ) -> Vec<crate::doctor::CheckResult>;
+
+    /// Outils manquants pour un `plan` : `ports` si des ports sont redirigés, `create` si
+    /// des VM seront créées (messages bloquants, vide si rien ne manque).
+    fn missing_tools(&self, ports: bool, create: bool) -> Vec<String>;
 }
 
 /// Moteur de VM de cet hôte.
@@ -460,6 +482,15 @@ mod tests {
                 .count(),
             0
         );
+        let host = hv.doctor_host_checks(&crate::config::VirtumPaths {
+            root: PathBuf::from("/x"),
+            images: PathBuf::from("/x/images"),
+            instances: PathBuf::from("/x/instances"),
+            keys: PathBuf::from("/x/keys"),
+            metadata: PathBuf::from("/x/metadata.json"),
+        });
+        assert!(host.len() == 1 && !host[0].ok, "doctor échoue clairement");
+        assert_eq!(hv.missing_tools(false, true).len(), 1, "plan bloque");
     }
 
     #[test]

@@ -67,23 +67,10 @@ const ENGINE: &[&str] = &[
     "ownership.rs",
 ];
 
-/// Usages pas encore migrés, par fichier. La liste raccourcit à chaque étape et doit être
-/// vide à la fin de la migration ; une entrée qui ne correspond plus à rien fait échouer
-/// le test (la retirer).
-const TOLERATED: &[(&str, &str)] = &[
-    ("doctor.rs", "\"cloud-localds\""),
-    ("doctor.rs", "\"qemu-img\""),
-    ("doctor.rs", "\"socat\""),
-    ("doctor.rs", "\"virsh\""),
-    ("doctor.rs", "crate::libvirt::"),
-    ("doctor.rs", "crate::libvirt;"),
-    ("doctor.rs", "crate::ownership"),
-    ("doctor.rs", "mounts::read_only_backend"),
-    ("doctor.rs", "mounts::resolve_virtiofsd_path"),
-    ("doctor.rs", "mounts::selinux_enforcing"),
-    ("plan.rs", "\"cloud-localds\""),
-    ("plan.rs", "\"socat\""),
-];
+/// Usages pas encore migrés, par fichier. Vide depuis la fin de la migration (v1.5) : le
+/// test est strict. Ne la remplir que pour une migration en cours ; une entrée qui ne
+/// correspond plus à rien fait échouer le test.
+const TOLERATED: &[(&str, &str)] = &[];
 
 /// Fichiers `.rs` de `dir` et de ses sous-dossiers, triés.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
