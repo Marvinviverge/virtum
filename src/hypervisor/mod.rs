@@ -21,6 +21,7 @@ use anyhow::Result;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(target_os = "linux")]
 mod libvirt;
 // Compilé aussi pour les tests : il reste vérifié sur Linux.
 #[cfg(any(test, not(target_os = "linux")))]
@@ -86,6 +87,8 @@ impl From<(u32, u32)> for Resources {
 }
 
 /// Réseaux d'une VM, quand sa définition est réécrite (`None` : garder l'existant).
+/// Hors de Linux, aucun moteur ne lit ces champs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NetworkArgs<'a> {
     /// Réseau virtuel (réseau d'un lab ou réseau par défaut).
@@ -94,7 +97,8 @@ pub(crate) struct NetworkArgs<'a> {
     pub bridge_interface: Option<&'a str>,
 }
 
-/// Où chercher l'adresse IP d'une VM.
+/// Où chercher l'adresse IP d'une VM. Hors de Linux, aucun moteur ne lit ces champs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum IpLookup<'a> {
     /// Carte sur un réseau virtuel (réseau d'un lab ou réseau par défaut).
