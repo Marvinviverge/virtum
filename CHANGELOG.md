@@ -2,6 +2,17 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## Non publié
+
+### Interne
+
+- **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur n'appelle libvirt ou ses outils.
+- La CI compile aussi Virtum sur macOS (sans tests ni VM : seul Linux est pris en charge).
+
+### Changements
+
+- **Hôte non x86_64** (ARM, par exemple) : le catalogue d'images ne propose que des images `amd64`. Un `os:` du catalogue y produit désormais un message clair, au lieu de télécharger une image d'une autre architecture. Rien ne change sur x86_64.
+
 ## [1.4.2] - 2026-11-28
 
 ### Corrections

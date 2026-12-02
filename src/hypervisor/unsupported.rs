@@ -262,4 +262,27 @@ impl Hypervisor for Unsupported {
     }
 
     fn stop_port_forwards(&self, _instance_dir: &Path) {}
+
+    fn vm_names(&self) -> Result<Vec<String>> {
+        refuse()
+    }
+
+    fn doctor_tool_checks(&self) -> Vec<crate::doctor::CheckResult> {
+        Vec::new()
+    }
+
+    fn doctor_host_checks(
+        &self,
+        _paths: &crate::config::VirtumPaths,
+    ) -> Vec<crate::doctor::CheckResult> {
+        vec![crate::doctor::CheckResult {
+            name: tr!(fr: "Système hôte", en: "Host system"),
+            ok: false,
+            detail: refuse::<()>().unwrap_err().to_string(),
+        }]
+    }
+
+    fn missing_tools(&self, _ports: bool, _create: bool) -> Vec<String> {
+        vec![refuse::<()>().unwrap_err().to_string()]
+    }
 }

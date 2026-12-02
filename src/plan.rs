@@ -352,22 +352,7 @@ async fn plan_async(file: Option<PathBuf>) -> Result<()> {
 
     print_images(&paths, &lab, &mut warnings)?;
 
-    if needs_socat && !command_exists("socat") {
-        errors.push(tr!(
-            fr: "socat est introuvable (requis pour `ports:`). Installez-le \
-                 ou lancez `virtum doctor`.",
-            en: "socat not found (required for `ports:`). Install it or run `virtum doctor`."
-        ));
-    }
-
-    if any_create && !command_exists("cloud-localds") {
-        errors.push(tr!(
-            fr: "cloud-localds est introuvable (création de nouvelles VM). \
-             Installez cloud-image-utils ou `virtum doctor`.",
-            en: "cloud-localds not found (needed to create new VMs). \
-             Install cloud-image-utils or run `virtum doctor`."
-        ));
-    }
+    errors.extend(hypervisor::current().missing_tools(needs_socat, any_create));
 
     if virtumfile::lab_uses_bridge(&lab) {
         let explicit = virtumfile::lab_bridge_interface_for_validation(&lab);
