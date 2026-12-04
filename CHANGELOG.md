@@ -6,7 +6,7 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
 ### Interne
 
-- **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur n'appelle libvirt ou ses outils.
+- **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Tout le code propre à libvirt est regroupé dans `src/hypervisor/libvirt/` ; les modules `libvirt`, `libvirt_access` et `ownership` ne sont plus exposés par la bibliothèque. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur ne lance les outils de libvirt.
 - La CI compile aussi Virtum sur macOS (sans tests ni VM : seul Linux est pris en charge).
 
 ### Changements

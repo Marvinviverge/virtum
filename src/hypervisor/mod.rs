@@ -31,6 +31,8 @@ mod unsupported;
 ///
 /// Les libellés sont ceux de libvirt (`running`, `shut off`…) : ils apparaissent dans la
 /// sortie de `ps`, que des scripts peuvent lire. Un état inconnu garde son libellé exact.
+// Seul le moteur libvirt s'en sert pour l'instant : inutilisé hors de Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VmState {
     Running,
@@ -42,6 +44,7 @@ pub(crate) enum VmState {
 }
 
 impl VmState {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn from_label(label: &str) -> Self {
         match label {
             "running" => Self::Running,

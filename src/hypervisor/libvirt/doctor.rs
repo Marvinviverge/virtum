@@ -104,13 +104,13 @@ fn check_virtiofsd() -> CheckResult {
             en: "{reason}: VMs and labs work, but shared folders (`mounts:`) do not."
         ),
     };
-    if crate::mounts::selinux_enforcing() {
+    if super::shares::selinux_enforcing() {
         return unavailable(tr!(
             fr: "SELinux en mode enforcing (il bloque le virtiofsd lancé par Virtum)",
             en: "SELinux in enforcing mode (it blocks the virtiofsd started by Virtum)"
         ));
     }
-    let Some(path) = crate::mounts::resolve_virtiofsd_path() else {
+    let Some(path) = super::shares::resolve_virtiofsd_path() else {
         return unavailable(tr!(
             fr: "absent (sudo apt install virtiofsd ; paquet inexistant sur Debian 12 et \
                  Ubuntu 22.04)",
@@ -124,7 +124,7 @@ fn check_virtiofsd() -> CheckResult {
             // (SECURITY.md, Limites) ; installer uidmap n'y change rien.
             // Les partages sont en lecture seule par défaut : sans moyen de l'imposer côté
             // hôte, seuls les partages `rw` fonctionnent.
-            if crate::mounts::read_only_backend(&path).is_none() {
+            if super::shares::read_only_backend(&path).is_none() {
                 return CheckResult {
                     name: format!("{name} ({})", path.display()),
                     ok: true,
@@ -388,7 +388,7 @@ fn check_bridge_lan() -> CheckResult {
 
 fn check_libvirt_default_network() -> CheckResult {
     let name = tr!(fr: "Réseau libvirt « default »", en: "libvirt network 'default'");
-    let output = match crate::libvirt::virsh_command()
+    let output = match super::domain::virsh_command()
         .args(["net-info", "default"])
         .output()
     {

@@ -1,7 +1,9 @@
 //! Moteur Linux : libvirt (`qemu:///system`) et KVM.
 //!
-//! Délègue au code libvirt existant (`crate::libvirt`), sans le modifier : il rejoindra ce
-//! dossier à la fin de la migration.
+//! Tout le code propre à libvirt est dans ce dossier : domaines (`domain`), réseau des labs
+//! (`network`), droits pour QEMU système (`access`), marqueur de propriété (`ownership`),
+//! disques (`disk`), partages (`shares`), redirections de ports (`ports`) et diagnostic
+//! (`doctor`).
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -13,56 +15,62 @@ use super::{
 };
 use crate::config::VirtumPaths;
 use crate::disk::DiskSize;
-use crate::lab_network::{self, DhcpHost, DhcpLease, LabSubnet};
-use crate::mounts::{self, ResolvedMount};
-use crate::port_forward::{self, PortBind, PortForward};
+use crate::lab_network::{DhcpHost, DhcpLease, LabSubnet};
+use crate::mounts::ResolvedMount;
+use crate::port_forward::{PortBind, PortForward};
 use crate::snapshot::DiskInfo;
+use crate::tr;
 use crate::virtumfile::Virtumfile;
-use crate::{libvirt, ownership, tr};
 
+mod access;
 mod disk;
 mod doctor;
+mod domain;
+mod network;
+mod ownership;
+mod ports;
+mod shares;
 
 pub(crate) struct Libvirt;
 
 impl Hypervisor for Libvirt {
     fn exists(&self, vm_id: &str) -> bool {
-        libvirt::domain_exists(vm_id)
+        domain::domain_exists(vm_id)
     }
 
     fn state(&self, vm_id: &str) -> Result<VmState> {
-        libvirt::domain_state(vm_id).map(|label| VmState::from_label(&label))
+        domain::domain_state(vm_id).map(|label| VmState::from_label(&label))
     }
 
     fn start(&self, vm_id: &str) -> Result<()> {
-        libvirt::start_domain(vm_id)
+        domain::start_domain(vm_id)
     }
 
     fn shutdown(&self, vm_id: &str) -> Result<()> {
-        libvirt::shutdown_domain(vm_id)
+        domain::shutdown_domain(vm_id)
     }
 
     fn kill(&self, vm_id: &str) -> Result<()> {
-        libvirt::destroy_domain(vm_id)
+        domain::destroy_domain(vm_id)
     }
 
     fn remove(&self, vm_id: &str) -> Result<()> {
-        libvirt::undefine_domain(vm_id)
+        domain::undefine_domain(vm_id)
     }
 
     fn set_autostart(&self, vm_id: &str, enabled: bool) -> Result<()> {
-        libvirt::set_domain_autostart(vm_id, enabled)
+        domain::set_domain_autostart(vm_id, enabled)
     }
 
     fn resources(&self, vm_id: &str) -> Result<Resources> {
-        libvirt::read_ram_vcpu_from_domain(vm_id).map(Resources::from)
+        domain::read_ram_vcpu_from_domain(vm_id).map(Resources::from)
     }
 
     fn stored_resources(&self, instance_dir: &Path) -> Result<Option<Resources>> {
         if !instance_dir.join("config.xml").is_file() {
             return Ok(None);
         }
-        libvirt::read_ram_vcpu_from_instance(instance_dir).map(|r| Some(Resources::from(r)))
+        domain::read_ram_vcpu_from_instance(instance_dir).map(|r| Some(Resources::from(r)))
     }
 
     fn set_resources(
@@ -72,7 +80,7 @@ impl Hypervisor for Libvirt {
         resources: Resources,
         network: NetworkArgs<'_>,
     ) -> Result<()> {
-        libvirt::redefine_domain_resources(
+        domain::redefine_domain_resources(
             instance_dir,
             vm_id,
             resources.ram_mb,
@@ -98,7 +106,7 @@ impl Hypervisor for Libvirt {
     }
 
     fn default_network(&self) -> &'static str {
-        libvirt::LIBVIRT_DEFAULT_NETWORK
+        domain::LIBVIRT_DEFAULT_NETWORK
     }
 
     fn ensure_lab_network(
@@ -107,47 +115,47 @@ impl Hypervisor for Libvirt {
         subnet: LabSubnet,
         can_recreate: bool,
     ) -> Result<String> {
-        lab_network::ensure_lab_network(lab_name, subnet, can_recreate)
+        network::ensure_lab_network(lab_name, subnet, can_recreate)
     }
 
     fn remove_lab_network(&self, lab_name: &str) -> Result<()> {
-        lab_network::destroy_lab_network(lab_name)
+        network::destroy_lab_network(lab_name)
     }
 
     fn network_defined(&self, network: &str) -> Result<bool> {
-        lab_network::lab_network_is_defined(network)
+        network::lab_network_is_defined(network)
     }
 
     fn network_active(&self, network: &str) -> Result<bool> {
-        lab_network::lab_network_is_active(network)
+        network::lab_network_is_active(network)
     }
 
     fn network_subnet(&self, network: &str) -> Result<Option<(Ipv4Addr, u8)>> {
-        lab_network::defined_subnet(network)
+        network::defined_subnet(network)
     }
 
     fn subnet_conflicts(&self, lab: &Virtumfile) -> Result<Vec<String>> {
-        lab_network::subnet_conflicts(lab)
+        network::subnet_conflicts(lab)
     }
 
     fn leases(&self, network: &str) -> Vec<DhcpLease> {
-        lab_network::dhcp_leases(network)
+        network::dhcp_leases(network)
     }
 
     fn reservations(&self, network: &str) -> Result<Vec<DhcpHost>> {
-        lab_network::dhcp_hosts(network)
+        network::dhcp_hosts(network)
     }
 
     fn reserve_ip(&self, network: &str, mac: &str, name: &str, ip: &str) -> Result<()> {
-        lab_network::ensure_dhcp_reservation(network, mac, name, ip)
+        network::ensure_dhcp_reservation(network, mac, name, ip)
     }
 
     fn release_ips(&self, network: &str, mac: &str) -> Result<usize> {
-        lab_network::remove_dhcp_reservations(network, mac)
+        network::remove_dhcp_reservations(network, mac)
     }
 
     fn nic_mac(&self, instance_dir: &Path, vm_id: &str) -> Option<String> {
-        libvirt::resolve_nic_mac(instance_dir, vm_id)
+        domain::resolve_nic_mac(instance_dir, vm_id)
     }
 
     fn ip_candidates<'a>(
@@ -162,7 +170,7 @@ impl Hypervisor for Libvirt {
     }
 
     fn guest_agent_ip(&self, vm_id: &str) -> Option<String> {
-        libvirt::guest_network_ipv4_from_agent(vm_id)
+        domain::guest_network_ipv4_from_agent(vm_id)
     }
 
     fn ip_troubleshooting(&self, vm_id: &str, lookup: IpLookup<'_>) -> String {
@@ -219,7 +227,7 @@ impl Hypervisor for Libvirt {
     }
 
     fn prepare_base_image(&self, path: &Path) -> Result<()> {
-        crate::libvirt_access::set_image_file_for_libvirt(path)
+        access::set_image_file_for_libvirt(path)
     }
 
     fn build_seed(&self, instance_dir: &Path) -> Result<PathBuf> {
@@ -227,7 +235,7 @@ impl Hypervisor for Libvirt {
     }
 
     fn write_definition(&self, instance_dir: &Path, spec: &VmSpec) -> Result<PathBuf> {
-        let domain = libvirt::DomainSpec {
+        let domain = domain::DomainSpec {
             vm_id: &spec.vm_id,
             ram_mb: spec.ram_mb,
             vcpus: spec.vcpus,
@@ -237,8 +245,8 @@ impl Hypervisor for Libvirt {
                 .nics
                 .iter()
                 .map(|nic| match nic {
-                    Nic::Network { name } => libvirt::VmNic::LibvirtNetwork { name: name.clone() },
-                    Nic::Bridge { host_interface } => libvirt::VmNic::MacvtapBridge {
+                    Nic::Network { name } => domain::VmNic::LibvirtNetwork { name: name.clone() },
+                    Nic::Bridge { host_interface } => domain::VmNic::MacvtapBridge {
                         host_interface: host_interface.clone(),
                     },
                 })
@@ -247,13 +255,13 @@ impl Hypervisor for Libvirt {
             filesystems: spec
                 .shares
                 .iter()
-                .map(|share| libvirt::VirtiofsSpec {
+                .map(|share| domain::VirtiofsSpec {
                     tag: share.tag.clone(),
                     socket_path: share.socket.clone(),
                 })
                 .collect(),
         };
-        libvirt::write_domain_xml(instance_dir, &domain)
+        domain::write_domain_xml(instance_dir, &domain)
     }
 
     fn refresh_definition(
@@ -262,13 +270,13 @@ impl Hypervisor for Libvirt {
         vm_id: &str,
         network: NetworkArgs<'_>,
     ) -> Result<Definition> {
-        let path = libvirt::refresh_domain_xml(
+        let path = domain::refresh_domain_xml(
             instance_dir,
             vm_id,
             network.network,
             network.bridge_interface,
         )?;
-        let mac = libvirt::parse_mac_address_from_xml(&std::fs::read_to_string(&path)?);
+        let mac = domain::parse_mac_address_from_xml(&std::fs::read_to_string(&path)?);
         Ok(Definition { path, mac })
     }
 
@@ -283,23 +291,23 @@ impl Hypervisor for Libvirt {
         let xml = std::fs::read_to_string(&xml_path).with_context(
             || tr!(fr: "Impossible de lire {}", en: "Cannot read {}", xml_path.display()),
         )?;
-        let nics = libvirt::parse_nics_from_xml(&xml);
+        let nics = domain::parse_nics_from_xml(&xml);
         let network = nics.iter().find_map(|nic| match nic {
-            libvirt::VmNic::LibvirtNetwork { name } => Some(name.clone()),
-            libvirt::VmNic::MacvtapBridge { .. } => None,
+            domain::VmNic::LibvirtNetwork { name } => Some(name.clone()),
+            domain::VmNic::MacvtapBridge { .. } => None,
         });
         let bridge = nics.iter().find_map(|nic| match nic {
-            libvirt::VmNic::MacvtapBridge { host_interface } => Some(host_interface.clone()),
-            libvirt::VmNic::LibvirtNetwork { .. } => None,
+            domain::VmNic::MacvtapBridge { host_interface } => Some(host_interface.clone()),
+            domain::VmNic::LibvirtNetwork { .. } => None,
         });
         Ok(Some((network, bridge)))
     }
 
     fn define(&self, vm_id: &str, definition: &Path, replace: bool) -> Result<()> {
         if replace {
-            libvirt::define_or_replace_domain(vm_id, definition)
+            domain::define_or_replace_domain(vm_id, definition)
         } else {
-            libvirt::define_domain(definition)
+            domain::define_domain(definition)
         }
     }
 
@@ -312,40 +320,34 @@ impl Hypervisor for Libvirt {
         seed: &Path,
         shares: bool,
     ) -> Result<()> {
-        crate::libvirt_access::prepare_storage_for_system_qemu(
-            paths,
-            base_image,
-            instance_dir,
-            disk,
-            seed,
-        )?;
+        access::prepare_storage_for_system_qemu(paths, base_image, instance_dir, disk, seed)?;
         if shares {
-            crate::libvirt_access::refresh_virtiofs_sockets_in_dir(instance_dir)?;
+            access::refresh_virtiofs_sockets_in_dir(instance_dir)?;
         }
         Ok(())
     }
 
     fn start_failure_hint(&self, paths: &VirtumPaths) -> String {
-        crate::libvirt_access::permission_denied_hint(paths)
+        access::permission_denied_hint(paths)
     }
 
     fn check_shares(&self, mounts: &[ResolvedMount]) -> Result<()> {
         if mounts.is_empty() {
             return Ok(());
         }
-        let virtiofsd = mounts::ensure_virtiofsd_usable()?;
+        let virtiofsd = shares::ensure_virtiofsd_usable()?;
         if let Some(ro) = mounts.iter().find(|m| m.read_only) {
-            mounts::ensure_read_only_possible(&virtiofsd, &ro.name)?;
+            shares::ensure_read_only_possible(&virtiofsd, &ro.name)?;
         }
         Ok(())
     }
 
     fn prepare_shares(&self, instance_dir: &Path, mounts: &mut [ResolvedMount]) -> Result<()> {
-        mounts::ensure_virtiofs_servers(instance_dir, mounts)
+        shares::ensure_virtiofs_servers(instance_dir, mounts)
     }
 
     fn teardown_shares(&self, instance_dir: &Path) {
-        mounts::teardown_virtiofs(instance_dir)
+        shares::teardown_virtiofs(instance_dir)
     }
 
     fn start_port_forwards(
@@ -355,15 +357,15 @@ impl Hypervisor for Libvirt {
         forwards: &[PortForward],
         bind: PortBind,
     ) -> Result<()> {
-        port_forward::start_instance_proxies(instance_dir, guest_ip, forwards, bind)
+        ports::start_instance_proxies(instance_dir, guest_ip, forwards, bind)
     }
 
     fn stop_port_forwards(&self, instance_dir: &Path) {
-        port_forward::stop_instance_proxies(instance_dir)
+        ports::stop_instance_proxies(instance_dir)
     }
 
     fn vm_names(&self) -> Result<Vec<String>> {
-        libvirt::list_domain_names()
+        domain::list_domain_names()
     }
 
     fn doctor_tool_checks(&self) -> Vec<crate::doctor::CheckResult> {
@@ -386,17 +388,17 @@ fn network_ip_candidates<'a>(
     vm_id: &'a str,
     network: &'a str,
 ) -> impl Iterator<Item = String> + 'a {
-    let domifaddr = std::iter::once_with(move || libvirt::domifaddr_all_sources(vm_id))
+    let domifaddr = std::iter::once_with(move || domain::domifaddr_all_sources(vm_id))
         .flatten()
-        .filter_map(|output| libvirt::parse_ipv4_from_domifaddr(&output));
+        .filter_map(|output| domain::parse_ipv4_from_domifaddr(&output));
     let agent =
-        std::iter::once_with(move || libvirt::guest_network_ipv4_from_agent(vm_id)).flatten();
+        std::iter::once_with(move || domain::guest_network_ipv4_from_agent(vm_id)).flatten();
     let lease = std::iter::once_with(move || {
-        let mac = libvirt::domiflist(vm_id)
+        let mac = domain::domiflist(vm_id)
             .ok()
-            .and_then(|output| libvirt::parse_mac_from_domiflist(&output))?;
-        let leases = libvirt::net_dhcp_leases(network).ok()?;
-        libvirt::parse_ipv4_from_dhcp_leases(&leases, &mac)
+            .and_then(|output| domain::parse_mac_from_domiflist(&output))?;
+        let leases = domain::net_dhcp_leases(network).ok()?;
+        domain::parse_ipv4_from_dhcp_leases(&leases, &mac)
             .filter(|ip| dhcp_lease_mac_matches(&leases, ip, &mac))
     })
     .flatten();
@@ -406,17 +408,17 @@ fn network_ip_candidates<'a>(
 /// Carte macvtap sur le réseau local : `domifaddr` (meilleure adresse de chaque source),
 /// agent invité, puis voisins ARP de la MAC.
 fn bridge_ip_candidates(vm_id: &str) -> impl Iterator<Item = String> + '_ {
-    let domifaddr = std::iter::once_with(move || libvirt::domifaddr_all_sources(vm_id))
+    let domifaddr = std::iter::once_with(move || domain::domifaddr_all_sources(vm_id))
         .flatten()
         .filter_map(|output| {
-            libvirt::select_best_bridge_ipv4(libvirt::parse_all_ipv4_from_domifaddr(&output))
+            domain::select_best_bridge_ipv4(domain::parse_all_ipv4_from_domifaddr(&output))
         });
-    let agent = std::iter::once_with(move || libvirt::guest_network_bridge_ipv4_from_agent(vm_id))
-        .flatten();
+    let agent =
+        std::iter::once_with(move || domain::guest_network_bridge_ipv4_from_agent(vm_id)).flatten();
     let neighbor = std::iter::once_with(move || {
-        let output = libvirt::domiflist(vm_id).ok()?;
-        let mac = libvirt::parse_mac_from_domiflist(&output)?;
-        libvirt::neighbor_ipv4_for_mac(&mac)
+        let output = domain::domiflist(vm_id).ok()?;
+        let mac = domain::parse_mac_from_domiflist(&output)?;
+        domain::neighbor_ipv4_for_mac(&mac)
     })
     .flatten();
     domifaddr.chain(agent).chain(neighbor)
@@ -428,6 +430,6 @@ fn dhcp_lease_mac_matches(leases: &str, ip: &str, mac: &str) -> bool {
     let mac = mac.to_ascii_lowercase();
     leases
         .lines()
-        .filter_map(libvirt::parse_dhcp_lease_line)
+        .filter_map(domain::parse_dhcp_lease_line)
         .any(|l| l.mac == mac && l.ip == ip)
 }
