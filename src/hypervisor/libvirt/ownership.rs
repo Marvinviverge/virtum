@@ -8,8 +8,8 @@
 
 use std::path::Path;
 
+use super::domain::xml_escape;
 use crate::fsutil::current_uid;
-use crate::libvirt::xml_escape;
 use crate::tr;
 
 /// Espace de noms XML du marqueur (`<metadata>` libvirt).
@@ -57,7 +57,7 @@ pub fn parse_owner_id(xml: &str) -> Option<String> {
 }
 
 fn virsh_metadata(cmd: &str, object: &str) -> Option<String> {
-    let output = crate::libvirt::virsh_command()
+    let output = super::domain::virsh_command()
         .args([cmd, object, OWNER_NS])
         .output()
         .ok()?;
@@ -99,10 +99,10 @@ pub fn network_owner(net_name: &str) -> Owner {
 /// Domaines libvirt (actifs ou non) qui ont une interface sur ce réseau. `None` si la
 /// liste n'a pas pu être établie (à traiter comme « réseau utilisé »).
 fn network_attached_domains(net_name: &str) -> Option<Vec<String>> {
-    let names = crate::libvirt::list_domain_names().ok()?;
+    let names = super::domain::list_domain_names().ok()?;
     let mut attached = Vec::new();
     for dom in names {
-        let output = crate::libvirt::virsh_command()
+        let output = super::domain::virsh_command()
             .args(["domiflist", &dom])
             .output()
             .ok()?;
@@ -170,7 +170,7 @@ pub fn domain_is_ours_for_instance(vm_id: &str, instance_dir: &Path) -> bool {
     match domain_owner(vm_id) {
         Owner::Us => true,
         Owner::Other(_) => false,
-        Owner::Unknown => crate::libvirt::virsh_command()
+        Owner::Unknown => super::domain::virsh_command()
             .args(["dumpxml", "--inactive", vm_id])
             .output()
             .ok()
@@ -188,7 +188,7 @@ pub fn domain_is_ours_for_instance(vm_id: &str, instance_dir: &Path) -> bool {
 /// s'il existe et n'appartient pas à cet état Virtum (marqueur d'un autre Virtum, ou sans
 /// marqueur et sans le disque de cette instance). L'entrée `metadata.json` est conservée.
 pub fn ensure_domain_ours(vm_id: &str, instance_dir: &Path) -> anyhow::Result<()> {
-    if !crate::libvirt::domain_exists(vm_id) || domain_is_ours_for_instance(vm_id, instance_dir) {
+    if !super::domain::domain_exists(vm_id) || domain_is_ours_for_instance(vm_id, instance_dir) {
         return Ok(());
     }
     let owner = match domain_owner(vm_id) {

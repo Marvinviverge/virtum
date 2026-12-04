@@ -1,16 +1,10 @@
 //! Garde-fou de la couche hyperviseur (v1.5) : seul le moteur libvirt parle à libvirt.
 //!
-//! Les commandes passent par `crate::hypervisor::current()`. Ce test analyse les fichiers
-//! `.rs` de `src/` (sous-dossiers compris) et signale, hors des fichiers du moteur libvirt :
-//! - l'usage des modules propres à libvirt (`crate::libvirt`, `crate::libvirt_access`,
-//!   `crate::ownership`) ;
-//! - le lancement des outils du moteur (`"virsh"`, `"qemu-img"`, `"virtiofsd"`, `"bwrap"`,
-//!   `"socat"`, `"cloud-localds"`) ;
-//! - les fonctions de `lab_network` qui interrogent libvirt (réseau du lab, baux et
-//!   réservations DHCP), celles de `mounts` qui pilotent virtiofsd et bubblewrap, et
-//!   celles de `port_forward` qui lancent socat. Leurs fonctions pures (nom et sous-réseau
-//!   du lab, adresses déclarées, validation des partages et des ports, commandes de
-//!   montage dans l'invité) restent communes.
+//! Les commandes passent par `crate::hypervisor::current()`. Tout le code propre à libvirt
+//! est dans `src/hypervisor/libvirt/`, module privé : le compilateur interdit déjà de
+//! l'appeler d'ailleurs. Ce test analyse les fichiers `.rs` de `src/` (sous-dossiers
+//! compris) et signale, hors de ce dossier, le lancement des outils du moteur (`"virsh"`,
+//! `"qemu-img"`, `"virtiofsd"`, `"bwrap"`, `"socat"`, `"cloud-localds"`).
 //!
 //! Les lignes de commentaire et le code de test (`#[cfg(test)]` en début de ligne, jusqu'à
 //! la fin du fichier) ne sont pas analysés.
@@ -18,54 +12,16 @@
 use std::path::{Path, PathBuf};
 
 const FORBIDDEN: &[&str] = &[
-    "crate::libvirt::",
-    "crate::libvirt;",
-    "crate::libvirt_access",
-    "crate::ownership",
     "\"virsh\"",
     "\"qemu-img\"",
     "\"virtiofsd\"",
     "\"bwrap\"",
     "\"socat\"",
     "\"cloud-localds\"",
-    "lab_network::ensure_lab_network",
-    "lab_network::destroy_lab_network",
-    "lab_network::lab_network_is_defined",
-    "lab_network::lab_network_is_active",
-    "lab_network::defined_subnet",
-    "lab_network::subnet_conflicts",
-    "lab_network::dhcp_leases",
-    "lab_network::dhcp_hosts",
-    "lab_network::ensure_dhcp_reservation",
-    "lab_network::remove_dhcp_reservations",
-    "lab_network::used_networks",
-    "lab_network::network_for_lab",
-    "mounts::ensure_virtiofs_servers",
-    "mounts::teardown_virtiofs",
-    "mounts::ensure_virtiofsd_usable",
-    "mounts::ensure_read_only_possible",
-    "mounts::resolve_virtiofsd_path",
-    "mounts::read_only_backend",
-    "mounts::selinux_enforcing",
-    "mounts::resolve_bwrap_path",
-    "port_forward::start_instance_proxies",
-    "port_forward::stop_instance_proxies",
 ];
 
 /// Dossier du moteur libvirt.
 const ENGINE_DIR: &str = "hypervisor/libvirt/";
-
-/// Code libvirt pas encore déplacé dans [`ENGINE_DIR`] ; il le rejoindra à la fin de la
-/// migration. `lab_network.rs`, `mounts.rs` et `port_forward.rs` mêlent encore le moteur
-/// et des fonctions communes : ils seront séparés à ce moment-là.
-const ENGINE: &[&str] = &[
-    "lab_network.rs",
-    "mounts.rs",
-    "port_forward.rs",
-    "libvirt.rs",
-    "libvirt_access.rs",
-    "ownership.rs",
-];
 
 /// Usages pas encore migrés, par fichier. Vide depuis la fin de la migration (v1.5) : le
 /// test est strict. Ne la remplir que pour une migration en cours ; une entrée qui ne
@@ -117,7 +73,7 @@ fn only_the_libvirt_engine_talks_to_libvirt() {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        if name.starts_with(ENGINE_DIR) || ENGINE.contains(&name.as_str()) {
+        if name.starts_with(ENGINE_DIR) {
             continue;
         }
         let src = std::fs::read_to_string(&path).unwrap();
@@ -137,7 +93,7 @@ fn only_the_libvirt_engine_talks_to_libvirt() {
     }
     assert!(
         report.is_empty(),
-        "Passer par crate::hypervisor::current() au lieu d'appeler libvirt directement :\n{}",
+        "Passer par crate::hypervisor::current() au lieu de lancer les outils du moteur :\n{}",
         report.join("\n")
     );
 }
@@ -146,16 +102,16 @@ fn only_the_libvirt_engine_talks_to_libvirt() {
 fn scanner_skips_comments_and_tests() {
     let src = r#"
 use crate::hypervisor;
-// crate::libvirt::domain_exists dans un commentaire
+// Command::new("virsh") dans un commentaire
     /// Lance `virsh` : documentation
 fn f() {
     let _ = std::process::Command::new("virsh");
-    crate::libvirt::set_domain_autostart("vm", false);
+    let _ = run_command("socat", &["-V"]);
 }
 #[cfg(test)]
 mod tests {
-    fn g() { crate::ownership::owner_tag(); }
+    fn g() { std::process::Command::new("qemu-img"); }
 }
 "#;
-    assert_eq!(violations(src), [(6, "\"virsh\""), (7, "crate::libvirt::")]);
+    assert_eq!(violations(src), [(6, "\"virsh\""), (7, "\"socat\"")]);
 }

@@ -70,6 +70,7 @@ pub struct DomainSpec<'a> {
 
 impl<'a> DomainSpec<'a> {
     /// Une seule NIC sur un réseau libvirt (v0.1 / lab NAT).
+    #[cfg(test)]
     pub fn with_libvirt_network(
         vm_id: &'a str,
         ram_mb: u32,
@@ -132,6 +133,7 @@ fn render_interface_xml(nic: &VmNic, mac: Option<&str>) -> String {
 ///
 /// Carte graphique `<video>` sans affichage : sans elle, le GRUB des images Debian 13 fait
 /// redémarrer la VM en boucle avant de charger le noyau (libvirt n'en ajoute pas d'office).
+#[cfg(test)]
 pub fn generate_domain_xml(spec: &DomainSpec<'_>) -> Result<String> {
     generate_domain_xml_for_machine(spec, QEMU_MACHINE)
 }
@@ -231,7 +233,7 @@ fn generate_domain_xml_for_machine(spec: &DomainSpec<'_>, machine: &str) -> Resu
         ram = spec.ram_mb,
         vcpus = spec.vcpus,
         seclabel = seclabel,
-        owner = crate::ownership::metadata_xml("  "),
+        owner = super::ownership::metadata_xml("  "),
         memory_backing = memory_backing,
         machine = xml_escape(machine),
         disk = xml_escape(&disk),
@@ -349,22 +351,13 @@ pub fn resolve_nic_mac(instance_dir: &Path, vm_id: &str) -> Option<String> {
 }
 
 /// Lit le réseau libvirt depuis `config.xml` (première NIC type `network`).
+#[cfg(test)]
 pub fn parse_network_from_xml(xml: &str) -> Option<String> {
     parse_nics_from_xml(xml)
         .into_iter()
         .find_map(|nic| match nic {
             VmNic::LibvirtNetwork { name } => Some(name),
             VmNic::MacvtapBridge { .. } => None,
-        })
-}
-
-/// Lit la première interface macvtap (`type='direct'`) depuis `config.xml`.
-pub fn parse_macvtap_interface_from_xml(xml: &str) -> Option<String> {
-    parse_nics_from_xml(xml)
-        .into_iter()
-        .find_map(|nic| match nic {
-            VmNic::MacvtapBridge { host_interface } => Some(host_interface),
-            VmNic::LibvirtNetwork { .. } => None,
         })
 }
 
@@ -715,9 +708,9 @@ pub fn list_domain_names() -> Result<Vec<String>> {
 /// Refuse d'agir sur un domaine qui porte le marqueur d'un autre Virtum (même nom de lab
 /// chez un autre utilisateur du même libvirt). Un domaine sans marqueur reste accepté ici :
 /// les appelants qui connaissent le dossier d'instance vérifient aussi ce cas
-/// ([`crate::ownership::ensure_domain_ours`]).
+/// ([`super::ownership::ensure_domain_ours`]).
 fn refuse_foreign_domain(vm_id: &str) -> Result<()> {
-    if let crate::ownership::Owner::Other(id) = crate::ownership::domain_owner(vm_id) {
+    if let super::ownership::Owner::Other(id) = super::ownership::domain_owner(vm_id) {
         bail!(tr!(
             fr: "Le domaine {vm_id} appartient à un autre Virtum ({id}) : refus d'y toucher.",
             en: "The domain {vm_id} belongs to another Virtum ({id}): refusing to touch it.",
@@ -834,11 +827,6 @@ pub fn undefine_domain(vm_id: &str) -> Result<()> {
     }
     refuse_foreign_domain(vm_id)?;
     run_virsh(&["undefine", vm_id]).map(|_| ())
-}
-
-pub fn domifaddr(vm_id: &str) -> Result<String> {
-    let output = run_virsh(&["domifaddr", vm_id])?;
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// Tries several `domifaddr` sources (lease, agent, default).
@@ -1199,7 +1187,7 @@ mod tests {
                 let raw_run = line.contains(concat!("run_command(", "\"virsh\""))
                     && !line.contains("virsh_args");
                 assert!(
-                    !(raw_run || raw_command && name != "libvirt.rs"),
+                    !(raw_run || raw_command && name != "hypervisor/libvirt/domain.rs"),
                     "{name}:{} appelle virsh sans -c qemu:///system : {line}",
                     i + 1
                 );
