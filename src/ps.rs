@@ -66,6 +66,9 @@ async fn ps_async(all: bool) -> Result<()> {
     }
 
     print_table(&rows);
+    if let Some(footer) = crate::chaos::ps_footer(&paths, &metadata.instances) {
+        eprintln!("{footer}");
+    }
     if !all {
         let hv = hypervisor::current();
         if let Some(hint) = stopped_lab_hint(&metadata.instances, |id| {

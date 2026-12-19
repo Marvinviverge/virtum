@@ -161,19 +161,11 @@ pub(crate) struct ImageInfo {
 }
 
 /// Débit maximal d'une carte réseau, en Kio/s (l'unité de libvirt).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rate {
     kib_per_sec: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 impl Rate {
     /// Débit en bits par seconde (`2mbit` → 2 000 000), arrondi au Kio/s inférieur, au
     /// moins 1 Kio/s.
@@ -191,6 +183,8 @@ impl Rate {
         }
     }
 
+    // Lu par le moteur libvirt seulement.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn kib_per_sec(self) -> u64 {
         self.kib_per_sec
     }
@@ -198,10 +192,6 @@ impl Rate {
 
 /// Limite du disque racine d'une VM : opérations et octets par seconde (lecture et
 /// écriture confondues). `None` : pas de limite sur ce critère.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DiskLimit {
     pub iops: Option<u64>,
@@ -210,10 +200,6 @@ pub(crate) struct DiskLimit {
 
 /// Pannes que le moteur sait provoquer (`virtum chaos`) ; une panne absente est refusée
 /// clairement avant toute action.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChaosCaps {
     /// Coupure des cartes réseau ([`Hypervisor::set_link`]).
@@ -226,17 +212,17 @@ pub(crate) struct ChaosCaps {
     pub disk_limit: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 impl ChaosCaps {
+    // Moteur libvirt (et faux moteur des tests).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) const ALL: Self = Self {
         link: true,
         pause: true,
         bandwidth: true,
         disk_limit: true,
     };
+    // Moteur sans pannes (hors de Linux, et dans les tests).
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
     pub(crate) const NONE: Self = Self {
         link: false,
         pause: false,
@@ -248,10 +234,6 @@ impl ChaosCaps {
 /// Réglages de panne en place sur une VM en marche, lus dans le moteur (`virtum chaos
 /// status` vérifie ce que l'état enregistré annonce). Le gel se lit avec
 /// [`Hypervisor::state`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChaosReadings {
     /// Au moins une carte a son lien coupé.
@@ -497,52 +479,24 @@ pub(crate) trait Hypervisor: Sync {
     // réussit si l'effet demandé est déjà en place.
 
     /// Pannes que ce moteur sait provoquer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn chaos_capabilities(&self) -> ChaosCaps;
 
     /// Lien de toutes les cartes réseau de la VM : coupé (`false`) ou rétabli (`true`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn set_link(&self, vm_id: &str, up: bool) -> Result<()>;
 
     /// Gèle la VM (processeurs arrêtés, mémoire gardée).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn pause(&self, vm_id: &str) -> Result<()>;
 
     /// Reprend une VM gelée.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn resume(&self, vm_id: &str) -> Result<()>;
 
     /// Débit maximal de chaque carte, en entrée et en sortie ; `None` retire la limite.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn set_bandwidth(&self, vm_id: &str, rate: Option<Rate>) -> Result<()>;
 
     /// Limite du disque racine ; `None` (ou une limite vide) la retire.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn set_disk_limit(&self, vm_id: &str, limit: Option<DiskLimit>) -> Result<()>;
 
     /// Réglages de panne en place sur la VM en marche.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-    )]
     fn chaos_readings(&self, vm_id: &str) -> Result<ChaosReadings>;
 
     // --- Diagnostic -----------------------------------------------------------------

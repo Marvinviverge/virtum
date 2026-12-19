@@ -1349,6 +1349,8 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
         hypervisor::current().start_port_forwards(&instance_dir, &ip, forwards, port_bind)?;
     }
 
+    // Aucune panne ne survit à un démarrage ; un arrêt brutal (`chaos crash`) est levé ici.
+    crate::chaos::forget_quietly(&paths.metadata, &instance_dir);
     crate::vout!(fr: "VM démarrée: {vm_id}", en: "VM started: {vm_id}");
     if let Some(ref lan) = lan_ip {
         crate::vout!("  IP (lab): {ip}"); // i18n-ok : identique en anglais
@@ -1420,6 +1422,13 @@ pub async fn stop_vm_async(reference: &str) -> Result<()> {
     let vm_id = instance.id.clone();
     let hv = hypervisor::current();
     hv.ensure_ours(&vm_id, &instance_dir_for(&paths, &vm_id)?)?;
+    let label = instance.name.clone().unwrap_or_else(|| vm_id.clone());
+    crate::chaos::before_stop(
+        &paths.metadata,
+        &instance_dir_for(&paths, &vm_id)?,
+        &vm_id,
+        &label,
+    );
 
     if hv.exists(&vm_id) {
         hv.shutdown(&vm_id).with_context(|| tr!(fr: "virsh shutdown a échoué pour {vm_id}", en: "virsh shutdown failed for {vm_id}"))?;
@@ -1465,6 +1474,8 @@ pub async fn kill_vm_async(reference: &str) -> Result<()> {
     hv.kill(&vm_id).with_context(
         || tr!(fr: "virsh destroy a échoué pour {vm_id}", en: "virsh destroy failed for {vm_id}"),
     )?;
+    let label = instance.name.clone().unwrap_or_else(|| vm_id.clone());
+    crate::chaos::forget(&paths.metadata, &instance_dir_for(&paths, &vm_id)?, &label);
     hypervisor::current().stop_port_forwards(&paths.instances.join(&vm_id));
 
     instance.status = InstanceStatus::Stopped;
@@ -1546,6 +1557,7 @@ pub async fn destroy_vm_async(reference: &str, purge_mounts: bool) -> Result<()>
     }
 
     if instance_dir.exists() {
+        crate::chaos::forget(&paths.metadata, &instance_dir, reference);
         hypervisor::current().teardown_shares(&instance_dir);
         fs::remove_dir_all(&instance_dir)
             .await

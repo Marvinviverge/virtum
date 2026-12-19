@@ -160,6 +160,71 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Provoke faults in running VMs (slow network, cut link, freeze, crash, slow disk), list them, lift them
+    Chaos {
+        #[command(subcommand)]
+        action: ChaosAction,
+    },
+}
+
+/// Pannes côté hôte, `status` et `heal` (`virtum chaos`).
+#[derive(Subcommand)]
+pub enum ChaosAction {
+    /// Limit the network bandwidth of a VM (in and out)
+    Bandwidth {
+        /// VM id or name
+        vm: String,
+        /// Maximum rate: kbit, mbit, gbit (e.g. `2mbit`)
+        #[arg(long)]
+        rate: String,
+    },
+    /// Cut the network link of every card of a VM
+    Disconnect {
+        /// VM id or name
+        vm: String,
+    },
+    /// Freeze a VM (CPUs stopped, memory kept)
+    Freeze {
+        /// VM id or name
+        vm: String,
+    },
+    /// Power a VM off abruptly, like a power cut (lifted by restarting it)
+    Crash {
+        /// VM id or name
+        vm: String,
+        /// Do not ask for confirmation (scripts)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Slow down the root disk of a VM
+    SlowDisk {
+        /// VM id or name
+        vm: String,
+        /// Maximum I/O operations per second
+        #[arg(long)]
+        iops: Option<u64>,
+        /// Maximum bytes per second: k, m, g (e.g. `1m`)
+        #[arg(long)]
+        bps: Option<String>,
+    },
+    /// List active faults, checking that each is really in place
+    Status {
+        /// VM id or name, or a fault (`web/2`) (default: the lab of the Virtumfile, else every VM)
+        #[arg(value_name = "VM")]
+        targets: Vec<String>,
+        /// Path to Virtumfile
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+    },
+    /// Lift faults (all of them by default)
+    Heal {
+        /// VM id or name, or a fault (`web/2`) (default: the lab of the Virtumfile, else every VM)
+        #[arg(value_name = "VM")]
+        targets: Vec<String>,
+        /// Path to Virtumfile
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+    },
 }
 
 /// Réglages de l'utilisateur (`~/.config/virtum/config.yml`).
