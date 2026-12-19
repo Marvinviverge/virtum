@@ -3,7 +3,8 @@
 //! Tout le code propre à libvirt est dans ce dossier : domaines (`domain`), réseau des labs
 //! (`network`), droits pour QEMU système (`access`), marqueur de propriété (`ownership`),
 //! disques (`disk`), partages (`shares`), redirections de ports (`ports`) et diagnostic
-//! (`doctor`).
+//! (`doctor`), pannes provoquées
+//! (`chaos`).
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::{
-    Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Nic, Resources, VmSpec, VmState,
+    ChaosCaps, ChaosReadings, Definition, DiskLimit, Hypervisor, ImageInfo, IpLookup, NetworkArgs,
+    Nic, Rate, Resources, VmSpec, VmState,
 };
 use crate::config::VirtumPaths;
 use crate::disk::DiskSize;
@@ -23,6 +25,12 @@ use crate::tr;
 use crate::virtumfile::Virtumfile;
 
 mod access;
+// Appelé seulement à travers le contrat, que rien n'utilise encore hors des tests.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
+)]
+mod chaos;
 mod disk;
 mod doctor;
 mod domain;
@@ -362,6 +370,34 @@ impl Hypervisor for Libvirt {
 
     fn stop_port_forwards(&self, instance_dir: &Path) {
         ports::stop_instance_proxies(instance_dir)
+    }
+
+    fn chaos_capabilities(&self) -> ChaosCaps {
+        ChaosCaps::ALL
+    }
+
+    fn set_link(&self, vm_id: &str, up: bool) -> Result<()> {
+        chaos::set_link(vm_id, up)
+    }
+
+    fn pause(&self, vm_id: &str) -> Result<()> {
+        chaos::pause(vm_id)
+    }
+
+    fn resume(&self, vm_id: &str) -> Result<()> {
+        chaos::resume(vm_id)
+    }
+
+    fn set_bandwidth(&self, vm_id: &str, rate: Option<Rate>) -> Result<()> {
+        chaos::set_bandwidth(vm_id, rate)
+    }
+
+    fn set_disk_limit(&self, vm_id: &str, limit: Option<DiskLimit>) -> Result<()> {
+        chaos::set_disk_limit(vm_id, limit)
+    }
+
+    fn chaos_readings(&self, vm_id: &str) -> Result<ChaosReadings> {
+        chaos::readings(vm_id)
     }
 
     fn vm_names(&self) -> Result<Vec<String>> {
