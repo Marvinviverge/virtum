@@ -4,6 +4,10 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
 ## Non publié
 
+### Sécurité
+
+- `serde_json` passe de 1.0.154 à 1.0.157 : corrige trois failles publiées le 06/12/2026 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), dont un débordement de pile à l'analyse d'un JSON hostile. Virtum ne lit du JSON que dans ses propres fichiers d'état et dans la sortie de libvirt et de `qemu-img` : le risque était faible.
+
 ### Interne
 
 - **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Tout le code propre à libvirt est regroupé dans `src/hypervisor/libvirt/` ; les modules `libvirt`, `libvirt_access` et `ownership` ne sont plus exposés par la bibliothèque. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur ne lance les outils de libvirt.
