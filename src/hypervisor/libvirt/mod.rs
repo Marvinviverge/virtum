@@ -2,8 +2,8 @@
 //!
 //! Tout le code propre à libvirt est dans ce dossier : domaines (`domain`), réseau des labs
 //! (`network`), droits pour QEMU système (`access`), marqueur de propriété (`ownership`),
-//! disques (`disk`), partages (`shares`), redirections de ports (`ports`) et diagnostic
-//! (`doctor`).
+//! disques (`disk`), partages (`shares`), redirections de ports (`ports`), diagnostic
+//! (`doctor`) et particularités de WSL2 (`wsl`).
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ mod network;
 mod ownership;
 mod ports;
 mod shares;
+mod wsl;
 
 pub(crate) struct Libvirt;
 

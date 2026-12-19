@@ -62,6 +62,9 @@ pub(super) fn host_checks(paths: &config::VirtumPaths) -> Vec<CheckResult> {
         check_bridge_lan(),
         check_virtum_storage(paths),
     ]
+    .into_iter()
+    .chain(super::wsl::checks())
+    .collect()
 }
 
 /// Outils manquants pour ce que `plan` s'apprête à faire (messages bloquants).
@@ -337,6 +340,20 @@ fn check_virtum_storage(paths: &config::VirtumPaths) -> CheckResult {
 
 fn check_bridge_lan() -> CheckResult {
     let name = tr!(fr: "Réseau bridge (LAN physique)", en: "Bridge network (physical LAN)");
+    if super::wsl::is_wsl() {
+        return CheckResult {
+            name,
+            ok: true,
+            detail: tr!(
+                fr: "indisponible sous WSL2 (optionnel) : le réseau de WSL est derrière un NAT, \
+                     `network: bridge` n'atteindrait pas le réseau local physique. Les VM et les \
+                     labs (NAT) fonctionnent.",
+                en: "unavailable under WSL2 (optional): the WSL network is behind a NAT, so \
+                     `network: bridge` would not reach the physical LAN. VMs and labs (NAT) \
+                     work."
+            ),
+        };
+    }
     let cap = bridge_network::scan_bridge_capability();
 
     if let Some(iface) = &cap.recommended_interface {
@@ -441,10 +458,19 @@ fn check_libvirt_default_network() -> CheckResult {
 
     let mut problems = Vec::new();
     if !active {
-        problems.push(tr!(
-            fr: "le réseau n'est pas actif (virsh -c qemu:///system net-start default)",
-            en: "the network is not active (virsh -c qemu:///system net-start default)"
-        ));
+        let bridge = field_value(&text, "Bridge:").unwrap_or_default();
+        if super::wsl::stale_bridge(&bridge) {
+            problems.push(tr!(
+                fr: "le réseau n'est pas actif et son pont {bridge} existe encore.{}",
+                en: "the network is not active and its bridge {bridge} still exists.{}",
+                super::wsl::stale_bridge_advice()
+            ));
+        } else {
+            problems.push(tr!(
+                fr: "le réseau n'est pas actif (virsh -c qemu:///system net-start default)",
+                en: "the network is not active (virsh -c qemu:///system net-start default)"
+            ));
+        }
     }
     if !autostart {
         problems.push(tr!(

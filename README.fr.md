@@ -75,6 +75,18 @@ virsh -c qemu:///system net-dumpxml default | sed 's/192\.168\.122\./192.168.123
 virsh -c qemu:///system net-define default.xml && virsh -c qemu:///system net-start default
 ```
 
+**Windows 11 (WSL2)** : Virtum tourne tel quel dans une distribution Ubuntu de WSL2, avec le paquet `.deb` et les étapes ci-dessous, y compris sur Windows Famille. Il faut Windows 11 (KVM dans WSL2 demande la virtualisation imbriquée) et un processeur dont la virtualisation est activée dans le BIOS/UEFI. Validé avec Virtum 1.4.2 sur Windows 11 Famille 26H2, WSL 2.6.1 et Ubuntu 24.04 : VM, labs avec provision et Ansible, ports ouverts depuis Windows (`http://localhost:<port>`), instantanés et dossiers partagés `rw`, y compris pour un lab rangé sur `C:` (`/mnt/c/…`). La création d'une VM prend le même temps que sur Linux natif (14 s). Deux réglages sont indispensables dans `%USERPROFILE%\.wslconfig`, sinon WSL s'arrête quelques secondes après la fermeture du dernier terminal, et vos VM avec lui :
+
+```ini
+[general]
+instanceIdleTimeout=-1
+
+[wsl2]
+vmIdleTimeout=-1
+```
+
+Puis, dans PowerShell : `wsl --shutdown`. WSL reste alors allumé jusqu'au prochain `wsl --shutdown` ou au redémarrage de Windows. `virtum doctor` vérifie ces réglages. Si un réseau refuse de démarrer (« Network is already in use by interface … »), la distribution a redémarré sans la VM de WSL : relancez WSL avec `wsl --shutdown`. Le réseau bridge (`network: bridge`) n'atteint pas le réseau local, et `bind: lan` n'est pas pris en charge (le pare-feu concerné est celui de Windows).
+
 ### Depuis une release (recommandé)
 
 Sur la [page des releases](https://github.com/Marvinviverge/virtum/releases), téléchargez `SHA256SUMS` et le paquet `.deb` (Debian, Ubuntu) ou l'archive `.tar.gz` (autres distributions).
