@@ -24,11 +24,6 @@ use crate::tr;
 use crate::virtumfile::Virtumfile;
 
 mod access;
-// Appelé seulement à travers le contrat, que rien n'utilise encore hors des tests.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `virtum chaos` (step 71)")
-)]
 mod chaos;
 mod disk;
 mod doctor;
