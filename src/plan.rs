@@ -65,6 +65,10 @@ async fn plan_async(file: Option<PathBuf>) -> Result<()> {
         &metadata,
     ));
     warnings.extend(crate::lab_diff::collect_mount_warnings(&lab, &metadata));
+    warnings.extend(crate::chaos::plan_warnings(
+        &paths,
+        &metadata::instances_for_lab(&metadata, &lab.name),
+    ));
 
     let port_plan: Vec<(String, Vec<PortForward>)> = lab
         .machines
