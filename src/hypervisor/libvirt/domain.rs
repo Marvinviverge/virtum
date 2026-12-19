@@ -709,7 +709,7 @@ pub fn list_domain_names() -> Result<Vec<String>> {
 /// chez un autre utilisateur du même libvirt). Un domaine sans marqueur reste accepté ici :
 /// les appelants qui connaissent le dossier d'instance vérifient aussi ce cas
 /// ([`super::ownership::ensure_domain_ours`]).
-fn refuse_foreign_domain(vm_id: &str) -> Result<()> {
+pub(super) fn refuse_foreign_domain(vm_id: &str) -> Result<()> {
     if let super::ownership::Owner::Other(id) = super::ownership::domain_owner(vm_id) {
         bail!(tr!(
             fr: "Le domaine {vm_id} appartient à un autre Virtum ({id}) : refus d'y toucher.",

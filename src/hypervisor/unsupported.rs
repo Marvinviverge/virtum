@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use super::{Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Resources, VmSpec, VmState};
+use super::{
+    ChaosCaps, ChaosReadings, Definition, DiskLimit, Hypervisor, ImageInfo, IpLookup, NetworkArgs,
+    Rate, Resources, VmSpec, VmState,
+};
 use crate::lab_network::{DhcpHost, DhcpLease, LabSubnet};
 use crate::tr;
 use crate::virtumfile::Virtumfile;
@@ -262,6 +265,34 @@ impl Hypervisor for Unsupported {
     }
 
     fn stop_port_forwards(&self, _instance_dir: &Path) {}
+
+    fn chaos_capabilities(&self) -> ChaosCaps {
+        ChaosCaps::NONE
+    }
+
+    fn set_link(&self, _vm_id: &str, _up: bool) -> Result<()> {
+        refuse()
+    }
+
+    fn pause(&self, _vm_id: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn resume(&self, _vm_id: &str) -> Result<()> {
+        refuse()
+    }
+
+    fn set_bandwidth(&self, _vm_id: &str, _rate: Option<Rate>) -> Result<()> {
+        refuse()
+    }
+
+    fn set_disk_limit(&self, _vm_id: &str, _limit: Option<DiskLimit>) -> Result<()> {
+        refuse()
+    }
+
+    fn chaos_readings(&self, _vm_id: &str) -> Result<ChaosReadings> {
+        refuse()
+    }
 
     fn vm_names(&self) -> Result<Vec<String>> {
         refuse()
