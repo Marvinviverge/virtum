@@ -95,6 +95,8 @@ pub(crate) struct FakeHypervisor {
     calls: Mutex<Vec<String>>,
     /// Pannes que le faux moteur sait provoquer ; `None` : toutes.
     chaos_caps: Mutex<Option<ChaosCaps>>,
+    /// Les réglages de panne échouent (moteur qui refuse au dernier moment).
+    chaos_fails: Mutex<bool>,
 }
 
 /// Désactive le faux moteur à la fin de la portée.
@@ -186,9 +188,17 @@ impl FakeHypervisor {
         *self.chaos_caps.lock().unwrap() = Some(caps);
     }
 
+    /// Fait échouer les réglages de panne suivants.
+    pub(crate) fn fail_chaos(&self) {
+        *self.chaos_fails.lock().unwrap() = true;
+    }
+
     /// Applique `f` aux réglages de panne d'une VM en marche (ou gelée), comme le vrai
     /// moteur ; refuse une VM arrêtée, inconnue ou d'un autre Virtum.
     fn with_live_chaos(&self, vm_id: &str, f: impl FnOnce(&mut FakeVm)) -> Result<()> {
+        if *self.chaos_fails.lock().unwrap() {
+            bail!("fake: réglage de panne refusé"); // i18n-ok : tests seulement
+        }
         match self.vms.lock().unwrap().get_mut(vm_id) {
             Some(vm) if vm.foreign_owner.is_some() => {
                 bail!("fake: {vm_id} appartient à un autre Virtum") // i18n-ok : tests seulement
@@ -692,9 +702,13 @@ impl Hypervisor for FakeHypervisor {
     }
 
     fn chaos_readings(&self, vm_id: &str) -> Result<ChaosReadings> {
-        let mut readings = None;
-        self.with_live_chaos(vm_id, |vm| readings = Some(vm.chaos.clone()))?;
-        Ok(readings.unwrap_or_default())
+        match self.vms.lock().unwrap().get(vm_id) {
+            Some(vm) if matches!(vm.state, VmState::Running | VmState::Paused) => {
+                Ok(vm.chaos.clone())
+            }
+            Some(_) => bail!("fake: {vm_id} n'est pas en marche"), // i18n-ok : tests seulement
+            None => Err(missing(vm_id)),
+        }
     }
 
     fn vm_names(&self) -> Result<Vec<String>> {
