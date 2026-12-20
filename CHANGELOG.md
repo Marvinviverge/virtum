@@ -2,28 +2,28 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
-## Non publié
-
-### Sécurité
-
-- `serde_json` passe de 1.0.154 à 1.0.157 : corrige trois failles publiées le 06/12/2026 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), dont un débordement de pile à l'analyse d'un JSON hostile. Virtum ne lit du JSON que dans ses propres fichiers d'état et dans la sortie de libvirt et de `qemu-img` : le risque était faible.
-
-### Interne
-
-- **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Tout le code propre à libvirt est regroupé dans `src/hypervisor/libvirt/` ; les modules `libvirt`, `libvirt_access` et `ownership` ne sont plus exposés par la bibliothèque. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur ne lance les outils de libvirt.
-- La CI compile aussi Virtum sur macOS (sans tests ni VM : seul Linux est pris en charge).
+## [1.4.3] - 2026-12-20
 
 ### Corrections
 
 - **VM coupée brutalement juste après sa création** (coupure de courant, `virsh destroy`, arrêt de WSL) : elle redémarrait sans réseau, à chaque fois (« Aucune adresse IP trouvée … après 60 secondes »), même après `virtum stop` et `virtum start`. cloud-init écrit la configuration réseau au premier démarrage, et ces écritures étaient encore en mémoire dans la VM quand Virtum l'annonçait prête. Virtum lance désormais `sync` dans la VM avant de l'annoncer prête. Reproduit sur Linux natif (2 fois sur 2) et sous WSL2 (3 sur 3) ; plus aucun échec avec le correctif. Un test d'intégration coupe une VM aussitôt créée et vérifie qu'elle redémarre.
 
-### Changements
+### Sécurité
 
-- **Hôte non x86_64** (ARM, par exemple) : le catalogue d'images ne propose que des images `amd64`. Un `os:` du catalogue y produit désormais un message clair, au lieu de télécharger une image d'une autre architecture. Rien ne change sur x86_64.
+- `serde_json` passe de 1.0.154 à 1.0.157 : corrige trois failles publiées le 06/12/2026 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), dont un débordement de pile à l'analyse d'un JSON hostile. Virtum ne lit du JSON que dans ses propres fichiers d'état et dans la sortie de libvirt et de `qemu-img` : le risque était faible.
 
 ### Plateformes
 
 - **Windows 11 (WSL2)** : Virtum tourne tel quel dans une distribution Ubuntu de WSL2, y compris sur Windows Famille (validé sur Windows 11 Famille 26H2, WSL 2.6.1, Ubuntu 24.04 ; voir le README). `virtum doctor` détecte WSL2 et vérifie les deux réglages de `.wslconfig` sans lesquels WSL s'arrête, avec les VM, quelques secondes après la fermeture du dernier terminal. Quand un réseau ne démarre pas à cause d'un pont resté d'une session précédente de WSL, `virtum doctor` et `virtum up` conseillent `wsl --shutdown` au lieu de `sudo virsh net-start`. Sous WSL2, `doctor` ne recommande plus le réseau bridge, qui n'atteint pas le réseau local.
+
+### Changements
+
+- **Hôte non x86_64** (ARM, par exemple) : le catalogue d'images ne propose que des images `amd64`. Un `os:` du catalogue y produit désormais un message clair, au lieu de télécharger une image d'une autre architecture. Rien ne change sur x86_64.
+
+### Interne
+
+- **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Tout le code propre à libvirt est regroupé dans `src/hypervisor/libvirt/` ; les modules `libvirt`, `libvirt_access` et `ownership` ne sont plus exposés par la bibliothèque. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur ne lance les outils de libvirt.
+- La CI compile aussi Virtum sur macOS (sans tests ni VM : seul Linux est pris en charge).
 
 ## [1.4.2] - 2026-11-28
 
