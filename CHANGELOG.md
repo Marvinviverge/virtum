@@ -2,6 +2,18 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## Non publié
+
+### Nouveautés
+
+- **`virtum chaos` : pannes provoquées.** Casser volontairement un lab en marche pour voir comment ses services réagissent, puis tout remettre en ordre.
+  - Huit pannes : `latency`, `loss` et `partition` (dans l'invité, avec `tc`, par le SSH de Virtum) ; `bandwidth`, `disconnect`, `freeze`, `crash` et `slow-disk` (côté hôte, par libvirt, sur la VM en marche seulement).
+  - `--to` limite latence et perte à certaines machines du lab ; `--duration` reste au premier plan et lève la panne à l'échéance ou à Ctrl-C.
+  - `virtum chaos status` vérifie que chaque panne est bien en place (et signale celles qu'un redémarrage a effacées) ; `--json` donne un format stable. `virtum chaos heal` lève tout, ou une panne précise (`web/2`).
+  - `virtum chaos run chaos.yml` applique un scénario d'un coup, dans l'ordre du fichier, validé en entier avant, avec le numéro de ligne de chaque erreur ([exemple](examples/chaos.yml)).
+  - Le trafic SSH de Virtum n'est jamais ralenti. Arrêter, prendre un instantané ou détruire une VM lève ses pannes ; `virtum ps` et `virtum plan` signalent les machines en panne.
+  - Le module `virtum::chaos` et `ssh::ssh_exec` sont publics et documentés, pour piloter le moteur depuis un autre programme (`examples/chaos_api.rs`).
+
 ## [1.4.3] - 2026-12-20
 
 ### Corrections

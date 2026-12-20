@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
 use super::fault::{self, Fault};
-use super::{ActiveFault, FaultPresence, Scope, Target};
-use crate::cli::ChaosAction;
+use super::{ActiveFault, Applied, FaultPresence, Scope, Target};
+use crate::cli::{ChaosAction, HoldArgs};
 use crate::metadata;
 use crate::tr;
 use crate::virtumfile;
@@ -30,59 +31,99 @@ pub fn command(action: ChaosAction) -> Result<()> {
 
 async fn run(action: ChaosAction) -> Result<()> {
     match action {
-        ChaosAction::Bandwidth { vm, rate } => {
+        ChaosAction::Bandwidth { vm, rate, hold } => {
+            let hold = hold_duration(&hold)?;
             let fault = Fault::Bandwidth {
                 rate_bits: fault::parse_rate(&rate)?,
             };
-            apply_one(&vm, fault).await
+            finish(vec![apply_one(&vm, fault).await?], hold).await
         }
-        ChaosAction::Disconnect { vm } => apply_one(&vm, Fault::Disconnect).await,
-        ChaosAction::Freeze { vm } => apply_one(&vm, Fault::Freeze).await,
-        ChaosAction::Crash { vm, yes } => {
+        ChaosAction::Disconnect { vm, hold } => {
+            let hold = hold_duration(&hold)?;
+            finish(vec![apply_one(&vm, Fault::Disconnect).await?], hold).await
+        }
+        ChaosAction::Freeze { vm, hold } => {
+            let hold = hold_duration(&hold)?;
+            finish(vec![apply_one(&vm, Fault::Freeze).await?], hold).await
+        }
+        ChaosAction::Crash { vm, yes, hold } => {
+            let hold = hold_duration(&hold)?;
             let target = super::resolve(&vm).await?;
             if !yes && !confirm_crash(&target.label)? {
                 crate::verr!(fr: "Arrêt brutal annulé.", en: "Crash cancelled.");
                 return Ok(());
             }
-            apply_target(&target, Fault::Crash).await
+            finish(vec![apply_target(&target, Fault::Crash).await?], hold).await
         }
-        ChaosAction::SlowDisk { vm, iops, bps } => {
-            apply_one(&vm, fault::slow_disk(iops, bps.as_deref())?).await
+        ChaosAction::SlowDisk {
+            vm,
+            iops,
+            bps,
+            hold,
+        } => {
+            let hold = hold_duration(&hold)?;
+            let fault = fault::slow_disk(iops, bps.as_deref())?;
+            finish(vec![apply_one(&vm, fault).await?], hold).await
         }
         ChaosAction::Latency {
             vm,
             delay,
             jitter,
             to,
+            hold,
         } => {
+            let hold = hold_duration(&hold)?;
             let to = vm_ids(&to).await?;
-            apply_one(&vm, fault::latency(&delay, jitter.as_deref(), to)?).await
+            let fault = fault::latency(&delay, jitter.as_deref(), to)?;
+            finish(vec![apply_one(&vm, fault).await?], hold).await
         }
-        ChaosAction::Loss { vm, percent, to } => {
+        ChaosAction::Loss {
+            vm,
+            percent,
+            to,
+            hold,
+        } => {
+            let hold = hold_duration(&hold)?;
             let fault = Fault::Loss {
                 per_mille: fault::parse_percent(&percent)?,
                 to: vm_ids(&to).await?,
             };
-            apply_one(&vm, fault).await
+            finish(vec![apply_one(&vm, fault).await?], hold).await
         }
-        ChaosAction::Partition { vms } => {
+        ChaosAction::Partition { vms, hold } => {
+            let hold = hold_duration(&hold)?;
             let mut targets = Vec::new();
             for vm in &vms {
                 targets.push(super::resolve(vm).await?);
             }
-            let names = names().await?;
             let applied = super::apply_partition(&targets).await?;
+            let names = names().await?;
             for a in &applied {
                 print_applied(a, &names);
             }
-            if let Some(first) = applied.first() {
-                lift_hint(&first.id);
-            }
-            Ok(())
+            finish(applied, hold).await
         }
-        ChaosAction::Status { targets, file } => {
+        ChaosAction::Run {
+            scenario,
+            file,
+            hold,
+        } => run_scenario(&scenario, file, hold_duration(&hold)?).await,
+        ChaosAction::Status {
+            targets,
+            file,
+            json,
+        } => {
             let scope = scope(&targets, file).await?;
-            print_status(&super::status(&scope).await?, &names().await?)
+            let report = super::status(&scope).await?;
+            let names = names().await?;
+            if json {
+                print_unreadable(&report);
+                let value = super::json::status(&report, &namer(&names));
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                Ok(())
+            } else {
+                print_status(&report, &names)
+            }
         }
         ChaosAction::Heal { targets, file } => {
             let scope = scope(&targets, file).await?;
@@ -91,9 +132,149 @@ async fn run(action: ChaosAction) -> Result<()> {
     }
 }
 
-async fn apply_one(reference: &str, fault: Fault) -> Result<()> {
+fn hold_duration(hold: &HoldArgs) -> Result<Option<Duration>> {
+    hold.duration.as_deref().map(fault::parse_hold).transpose()
+}
+
+async fn apply_one(reference: &str, fault: Fault) -> Result<Applied> {
     let target = super::resolve(reference).await?;
     apply_target(&target, fault).await
+}
+
+/// Après l'application : indication pour lever, ou attente de l'échéance `--duration`
+/// (ou d'un signal) puis levée des pannes que la commande a posées.
+async fn finish(applied: Vec<Applied>, hold: Option<Duration>) -> Result<()> {
+    let fresh: Vec<Applied> = applied.into_iter().filter(|a| !a.already).collect();
+    let Some(first) = fresh.first() else {
+        return Ok(());
+    };
+    let Some(duration) = hold else {
+        lift_hint(&first.id);
+        return Ok(());
+    };
+    let until = jiff::SignedDuration::try_from(duration)
+        .ok()
+        .and_then(|d| jiff::Timestamp::now().checked_add(d).ok())
+        .context(tr!(fr: "Durée trop longue.", en: "Duration too long."))?;
+    super::set_until(&fresh, until).await?;
+    crate::verr!(
+        fr: "Levée automatique dans {} (Ctrl-C pour lever maintenant)…",
+        en: "Automatic lift in {} (Ctrl-C to lift now)…",
+        fault::format_hold(duration)
+    );
+    wait_or_signal(duration).await;
+    let report = super::lift(&fresh).await?;
+    report_lift(&report)
+}
+
+/// Attend `duration`, ou `SIGINT` (Ctrl-C), `SIGTERM` ou `SIGHUP` (terminal fermé). Les
+/// gestionnaires restent en place ensuite : un second Ctrl-C n'interrompt pas la levée.
+async fn wait_or_signal(duration: Duration) {
+    use tokio::signal::unix::{signal, Signal, SignalKind};
+    async fn recv(signal: &mut Option<Signal>) {
+        match signal {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let mut hangup = signal(SignalKind::hangup()).ok();
+    tokio::select! {
+        () = tokio::time::sleep(duration) => {}
+        () = recv(&mut interrupt) => {}
+        () = recv(&mut terminate) => {}
+        () = recv(&mut hangup) => {}
+    }
+}
+
+/// Sortie de la levée automatique. Écrite sans paniquer : après `SIGHUP`, le terminal
+/// n'existe plus.
+fn report_lift(report: &super::HealReport) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    for healed in &report.healed {
+        let _ = writeln!(
+            out,
+            "{}",
+            tr!(fr: "Panne {} levée.", en: "Fault {} lifted.", healed.id)
+        );
+    }
+    if report.failed.is_empty() {
+        return Ok(());
+    }
+    let mut err = std::io::stderr();
+    for (id, cause) in &report.failed {
+        let _ = writeln!(
+            err,
+            "{}",
+            tr!(fr: "erreur [{id}] : {cause}", en: "error [{id}]: {cause}")
+        );
+    }
+    bail!(tr!(
+        fr: "{} panne(s) n'ont pas pu être levées ; elles restent enregistrées (virtum chaos status).",
+        en: "{} fault(s) could not be lifted; they stay recorded (virtum chaos status).",
+        report.failed.len()
+    ));
+}
+
+/// `virtum chaos run` : tout est validé avant ; un échec en route défait ce que la
+/// commande a déjà appliqué.
+async fn run_scenario(
+    path: &std::path::Path,
+    file: Option<PathBuf>,
+    hold: Option<Duration>,
+) -> Result<()> {
+    let scenario = super::scenario::load(path, file).await?;
+    let hold = hold.or(scenario.duration);
+    let names = names().await?;
+    let mut applied: Vec<Applied> = Vec::new();
+    for step in scenario.steps {
+        if let Some((after, machine)) = &step.deferred {
+            crate::verr!(
+                fr: "{}:{} posée après la ligne {after} : celle-ci passe par SSH dans {machine}.",
+                en: "{}:{} applied after line {after}: that one goes through SSH into {machine}.",
+                path.display(),
+                step.line
+            );
+        }
+        let result = match step.action {
+            super::scenario::Action::One(target, fault) => {
+                super::apply(&target, fault).await.map(|a| vec![a])
+            }
+            super::scenario::Action::Partition(targets) => super::apply_partition(&targets).await,
+        };
+        match result {
+            Ok(list) => {
+                for a in &list {
+                    print_applied(a, &names);
+                }
+                applied.extend(list);
+            }
+            Err(err) => {
+                let fresh: Vec<Applied> = applied.into_iter().filter(|a| !a.already).collect();
+                if !fresh.is_empty() {
+                    let ids: Vec<&str> = fresh.iter().map(|a| a.id.as_str()).collect();
+                    match super::lift(&fresh).await {
+                        Ok(report) if report.failed.is_empty() => crate::verr!(
+                            fr: "Pannes déjà appliquées défaites : {}.",
+                            en: "Faults already applied were undone: {}.",
+                            ids.join(", ")
+                        ),
+                        _ => crate::verr!(
+                            fr: "Pannes déjà appliquées, à lever : virtum chaos heal {}",
+                            en: "Faults already applied, to lift: virtum chaos heal {}",
+                            ids.join(" ")
+                        ),
+                    }
+                }
+                return Err(err.context(format!("{}:{}", path.display(), step.line)));
+            }
+        }
+    }
+    finish(applied, hold).await
 }
 
 /// Ids des VM citées par `--to`.
@@ -119,7 +300,7 @@ async fn names() -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-fn namer(names: &BTreeMap<String, String>) -> impl Fn(&str) -> String + '_ {
+pub(super) fn namer(names: &BTreeMap<String, String>) -> impl Fn(&str) -> String + '_ {
     |id| names.get(id).cloned().unwrap_or_else(|| id.to_string())
 }
 
@@ -150,13 +331,10 @@ fn lift_hint(id: &str) {
     );
 }
 
-async fn apply_target(target: &Target, fault: Fault) -> Result<()> {
+async fn apply_target(target: &Target, fault: Fault) -> Result<Applied> {
     let applied = super::apply(target, fault).await?;
     print_applied(&applied, &names().await?);
-    if !applied.already {
-        lift_hint(&applied.id);
-    }
-    Ok(())
+    Ok(applied)
 }
 
 /// Confirmation de l'arrêt brutal ; sans terminal, refus (il faut `--yes`).
@@ -236,13 +414,17 @@ fn presence_note(fault: &ActiveFault) -> String {
     }
 }
 
-fn print_status(report: &super::StatusReport, names: &BTreeMap<String, String>) -> Result<()> {
+fn print_unreadable(report: &super::StatusReport) {
     for (label, err) in &report.unreadable {
         crate::verr!(
             fr: "État des pannes de {label} illisible ({err}). virtum chaos heal {label} remet tout à zéro.",
             en: "Fault state of {label} is unreadable ({err}). virtum chaos heal {label} resets everything."
         );
     }
+}
+
+fn print_status(report: &super::StatusReport, names: &BTreeMap<String, String>) -> Result<()> {
+    print_unreadable(report);
     if report.faults.is_empty() {
         crate::vout!(fr: "Aucune panne active.", en: "No active fault.");
         return Ok(());

@@ -7,12 +7,44 @@
 //! efface : `stop`, `snapshot`, `down` et `destroy` les retirent de l'état et le disent.
 //!
 //! L'API ne fait aucun affichage : la commande (`command.rs`) s'en charge.
+//!
+//! # Utiliser le moteur depuis un autre programme
+//!
+//! Le module est public et stable au sein d'une version mineure : [`resolve`] trouve une
+//! VM, [`apply`] et [`apply_partition`] posent des pannes, [`status`] les liste avec leur
+//! présence vérifiée, [`lift`] et [`heal`] les lèvent, [`exec`] lance une commande dans
+//! une VM pour vérifier son état réel. Exemple complet : `examples/chaos_api.rs`.
+//!
+//! ```no_run
+//! use virtum::chaos::{self, fault, Scope};
+//!
+//! # async fn demo() -> anyhow::Result<()> {
+//! let web = chaos::resolve("web").await?;
+//! let db = chaos::resolve("db").await?;
+//! // 200 ms de latence de web vers db.
+//! let latency = fault::latency("200ms", None, vec![db.vm_id.clone()])?;
+//! let applied = chaos::apply(&web, latency).await?;
+//!
+//! // Le service tient-il ? Commande lancée dans la VM, arguments passés tels quels.
+//! let out = chaos::exec(&web, &["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "http://localhost/"], None).await?;
+//! println!("HTTP {}", out.stdout);
+//!
+//! let report = chaos::status(&Scope::Targets(vec![(web.clone(), None)])).await?;
+//! for f in &report.faults {
+//!     println!("{} {} {:?}", f.id(), f.stored.fault.kind(), f.presence);
+//! }
+//! chaos::lift(&[applied]).await?;
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod fault;
 pub(crate) mod state;
 
 mod command;
 mod guest;
+mod json;
+mod scenario;
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -27,6 +59,7 @@ pub use state::StoredFault;
 use crate::config::{self, VirtumPaths};
 use crate::hypervisor::{self, ChaosReadings, DiskLimit, Rate, VmState};
 use crate::metadata::{self, Instance, InstanceStatus, Metadata};
+use crate::ssh;
 use crate::tr;
 use crate::vm;
 
@@ -69,6 +102,10 @@ pub async fn resolve(reference: &str) -> Result<Target> {
 pub struct Applied {
     /// Identifiant affiché (`web/2`).
     pub id: String,
+    /// VM de la panne.
+    pub target: Target,
+    /// Numéro de la panne dans la VM (le `2` de `web/2`).
+    pub number: u32,
     pub fault: Fault,
     /// Panne du même type remplacée.
     pub replaced: Option<String>,
@@ -331,6 +368,8 @@ pub async fn apply(target: &Target, fault: Fault) -> Result<Applied> {
         if matches!(fault, Fault::Disconnect | Fault::Freeze) {
             return Ok(Applied {
                 id: target.fault_id(existing.id),
+                target: target.clone(),
+                number: existing.id,
                 fault,
                 replaced: None,
                 already: true,
@@ -348,6 +387,8 @@ pub async fn apply(target: &Target, fault: Fault) -> Result<Applied> {
         })?;
         return Ok(Applied {
             id: target.fault_id(id),
+            target: target.clone(),
+            number: id,
             fault,
             replaced: None,
             already: false,
@@ -372,6 +413,8 @@ pub async fn apply(target: &Target, fault: Fault) -> Result<Applied> {
     })?;
     Ok(Applied {
         id: target.fault_id(id),
+        target: target.clone(),
+        number: id,
         fault,
         replaced: replaced.map(|old| target.fault_id(old)),
         already: false,
@@ -426,6 +469,8 @@ async fn apply_guest(paths: &VirtumPaths, target: &Target, fault: Fault) -> Resu
     })?;
     Ok(Applied {
         id: target.fault_id(id),
+        target: target.clone(),
+        number: id,
         fault,
         replaced: replaced.map(|old| target.fault_id(old)),
         already: false,
@@ -499,12 +544,59 @@ pub async fn apply_partition(targets: &[Target]) -> Result<Vec<Applied>> {
         state::update(&paths.metadata, &target.instance_dir, |s| s.confirm(id))?;
         result.push(Applied {
             id: target.fault_id(id),
+            target: target.clone(),
+            number: id,
             fault,
             replaced: None,
             already: false,
         });
     }
     Ok(result)
+}
+
+/// Enregistre l'échéance `--duration` des pannes appliquées (colonne `UNTIL` de `status`).
+pub async fn set_until(applied: &[Applied], until: jiff::Timestamp) -> Result<()> {
+    let paths = config::ensure_layout().await?;
+    for a in applied {
+        state::update(&paths.metadata, &a.target.instance_dir, |s| {
+            if let Some(f) = s.faults.iter_mut().find(|f| f.id == a.number) {
+                f.until = Some(until.to_string());
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Lève exactement les pannes `applied` (une partition, sur toutes ses machines).
+pub async fn lift(applied: &[Applied]) -> Result<HealReport> {
+    let targets = applied
+        .iter()
+        .map(|a| (a.target.clone(), Some(a.number)))
+        .collect();
+    heal(&Scope::Targets(targets)).await
+}
+
+/// Exécute une commande dans la VM, par le SSH de Virtum (clé et clé d'hôte épinglées),
+/// et renvoie sa sortie quel que soit son code de sortie. Chaque élément de `argv` est
+/// passé tel quel, sans interprétation par le shell de l'invité.
+///
+/// Erreur si la VM n'a pas d'adresse ou si SSH échoue (VM injoignable, clé d'hôte
+/// différente) ; un code de sortie non nul n'est pas une erreur.
+pub async fn exec(target: &Target, argv: &[&str], stdin: Option<&[u8]>) -> Result<ssh::ExecOutput> {
+    if argv.is_empty() {
+        bail!(tr!(fr: "Commande vide.", en: "Empty command."));
+    }
+    let paths = config::ensure_layout().await?;
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
+    let instance = metadata::find_instance(&metadata, &target.vm_id).with_context(|| {
+        tr!(
+            fr: "VM {} introuvable dans l'état de Virtum.",
+            en: "VM {} not found in Virtum's state.",
+            target.vm_id
+        )
+    })?;
+    let access = guest::GuestAccess::new(&paths.keys, &target.instance_dir, instance)?;
+    access.exec(&ssh::quote_argv(argv), stdin)
 }
 
 fn partition_peers(targets: &[Target], me: &Target) -> Vec<String> {
