@@ -1,5 +1,6 @@
 //! `virtum chaos` : analyse des sous-commandes et affichage.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -48,9 +49,40 @@ async fn run(action: ChaosAction) -> Result<()> {
         ChaosAction::SlowDisk { vm, iops, bps } => {
             apply_one(&vm, fault::slow_disk(iops, bps.as_deref())?).await
         }
+        ChaosAction::Latency {
+            vm,
+            delay,
+            jitter,
+            to,
+        } => {
+            let to = vm_ids(&to).await?;
+            apply_one(&vm, fault::latency(&delay, jitter.as_deref(), to)?).await
+        }
+        ChaosAction::Loss { vm, percent, to } => {
+            let fault = Fault::Loss {
+                per_mille: fault::parse_percent(&percent)?,
+                to: vm_ids(&to).await?,
+            };
+            apply_one(&vm, fault).await
+        }
+        ChaosAction::Partition { vms } => {
+            let mut targets = Vec::new();
+            for vm in &vms {
+                targets.push(super::resolve(vm).await?);
+            }
+            let names = names().await?;
+            let applied = super::apply_partition(&targets).await?;
+            for a in &applied {
+                print_applied(a, &names);
+            }
+            if let Some(first) = applied.first() {
+                lift_hint(&first.id);
+            }
+            Ok(())
+        }
         ChaosAction::Status { targets, file } => {
             let scope = scope(&targets, file).await?;
-            print_status(&super::status(&scope).await?)
+            print_status(&super::status(&scope).await?, &names().await?)
         }
         ChaosAction::Heal { targets, file } => {
             let scope = scope(&targets, file).await?;
@@ -64,9 +96,35 @@ async fn apply_one(reference: &str, fault: Fault) -> Result<()> {
     apply_target(&target, fault).await
 }
 
-async fn apply_target(target: &Target, fault: Fault) -> Result<()> {
-    let applied = super::apply(target, fault).await?;
-    let detail = applied.fault.detail();
+/// Ids des VM citées par `--to`.
+async fn vm_ids(references: &[String]) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for reference in references {
+        let id = super::resolve(reference).await?.vm_id;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Nom affiché de chaque VM de l'état, par id.
+async fn names() -> Result<BTreeMap<String, String>> {
+    let paths = crate::config::ensure_layout().await?;
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
+    Ok(metadata
+        .instances
+        .iter()
+        .map(|i| (i.id.clone(), i.name.clone().unwrap_or_else(|| i.id.clone())))
+        .collect())
+}
+
+fn namer(names: &BTreeMap<String, String>) -> impl Fn(&str) -> String + '_ {
+    |id| names.get(id).cloned().unwrap_or_else(|| id.to_string())
+}
+
+fn print_applied(applied: &super::Applied, names: &BTreeMap<String, String>) {
+    let detail = applied.fault.detail(&namer(names));
     let line = format!("{}  {}  {detail}", applied.id, applied.fault.kind());
     let line = line.trim_end();
     if applied.already {
@@ -74,7 +132,7 @@ async fn apply_target(target: &Target, fault: Fault) -> Result<()> {
             "{line}  {}",
             tr!(fr: "(déjà en place)", en: "(already in place)")
         );
-        return Ok(());
+        return;
     }
     match &applied.replaced {
         Some(old) => println!(
@@ -83,11 +141,21 @@ async fn apply_target(target: &Target, fault: Fault) -> Result<()> {
         ),
         None => println!("{line}"),
     }
+}
+
+fn lift_hint(id: &str) {
     crate::verr!(
-        fr: "Levez-la avec : virtum chaos heal {}   (ou : virtum chaos heal)",
-        en: "Lift it with: virtum chaos heal {}   (or: virtum chaos heal)",
-        applied.id
+        fr: "Levez-la avec : virtum chaos heal {id}   (ou : virtum chaos heal)",
+        en: "Lift it with: virtum chaos heal {id}   (or: virtum chaos heal)"
     );
+}
+
+async fn apply_target(target: &Target, fault: Fault) -> Result<()> {
+    let applied = super::apply(target, fault).await?;
+    print_applied(&applied, &names().await?);
+    if !applied.already {
+        lift_hint(&applied.id);
+    }
     Ok(())
 }
 
@@ -156,6 +224,10 @@ fn presence_note(fault: &ActiveFault) -> String {
         (FaultPresence::Missing, Fault::Crash) => {
             tr!(fr: "⚠ VM redémarrée", en: "⚠ VM restarted")
         }
+        (FaultPresence::Missing, fault) if fault.is_guest() => tr!(
+            fr: "⚠ absente (redémarrage de l'invité ?)",
+            en: "⚠ missing (guest rebooted?)"
+        ),
         (FaultPresence::Missing, _) => tr!(
             fr: "⚠ absente (VM arrêtée ou réglage retiré)",
             en: "⚠ missing (VM stopped or setting removed)"
@@ -164,7 +236,7 @@ fn presence_note(fault: &ActiveFault) -> String {
     }
 }
 
-fn print_status(report: &super::StatusReport) -> Result<()> {
+fn print_status(report: &super::StatusReport, names: &BTreeMap<String, String>) -> Result<()> {
     for (label, err) in &report.unreadable {
         crate::verr!(
             fr: "État des pannes de {label} illisible ({err}). virtum chaos heal {label} remet tout à zéro.",
@@ -179,7 +251,7 @@ fn print_status(report: &super::StatusReport) -> Result<()> {
         .faults
         .iter()
         .map(|f| {
-            let detail = [f.stored.fault.detail(), presence_note(f)]
+            let detail = [f.stored.fault.detail(&namer(names)), presence_note(f)]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()

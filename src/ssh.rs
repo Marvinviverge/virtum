@@ -619,6 +619,77 @@ fn ssh_run_remote_command(
     ))
 }
 
+/// Sortie d'une commande exécutée dans une VM ([`ssh_exec`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Code de sortie de la commande distante (`None` : tuée par un signal).
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Exécute `remote` dans la VM (SSH non interactif, délai de connexion court) et renvoie
+/// sa sortie, quel que soit son code de sortie. `stdin` est envoyé sur son entrée standard.
+/// Erreur seulement si SSH lui-même échoue (VM injoignable, clé d'hôte différente).
+pub fn ssh_exec(
+    private_key: &Path,
+    user: &str,
+    host: &str,
+    port: u16,
+    remote: &str,
+    stdin: Option<&[u8]>,
+    opts: &SshSessionOpts,
+) -> Result<ExecOutput> {
+    use std::io::Write;
+    let key = path_arg(private_key)?;
+    let target = format!("{user}@{host}");
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-i").arg(key);
+    // Premier réglage retenu par ssh : passe avant le ConnectTimeout par défaut.
+    cmd.arg("-o").arg("ConnectTimeout=10");
+    append_security_opts(&mut cmd, opts, true)?;
+    if port != 22 {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    cmd.arg(&target)
+        .arg(remote)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(
+        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+    )?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(input).with_context(
+            || tr!(fr: "Envoi vers ssh ({target}) impossible", en: "Cannot write to ssh ({target})"),
+        )?;
+    }
+    let output = child.wait_with_output().with_context(
+        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+    )?;
+    let stderr = crate::output::sanitize_terminal(&String::from_utf8_lossy(&output.stderr));
+    // 255 : échec de ssh lui-même (connexion, authentification, clé d'hôte).
+    if output.status.code() == Some(255) {
+        if let Some(msg) = map_ssh_host_key_error(&stderr, opts) {
+            bail!("{msg}");
+        }
+        bail!(tr!(
+            fr: "Connexion SSH à {target} impossible : {}",
+            en: "Cannot connect to {target} over SSH: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(ExecOutput {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr,
+    })
+}
+
 /// Commande SSH non interactive (BatchMode), ex. `bash -lc '…'`.
 pub fn ssh_run_command(
     private_key: &Path,

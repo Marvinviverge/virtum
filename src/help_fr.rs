@@ -64,6 +64,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("chaos freeze", "Gèle une VM (processeurs arrêtés, mémoire gardée)"),
     ("chaos crash", "Éteint brutalement une VM, comme une coupure de courant (levée en la redémarrant)"),
     ("chaos slow-disk", "Ralentit le disque racine d'une VM"),
+    ("chaos latency", "Ajoute un délai au trafic sortant d'une VM (dans l'invité, avec tc)"),
+    ("chaos loss", "Perd une part des paquets sortants d'une VM (dans l'invité, avec tc)"),
+    ("chaos partition", "Coupe tout échange entre des machines d'un lab, dans les deux sens (chaque paire des VM citées)"),
     ("chaos status", "Liste les pannes actives, en vérifiant que chacune est bien en place"),
     ("chaos heal", "Lève des pannes (toutes par défaut)"),
 ];
@@ -76,6 +79,7 @@ const VM_REF_SHORT: &str = "Id ou nom de la VM";
 const VM_REF_LAB: &str = "Id ou nom de la VM (par défaut : tout le lab)";
 const NO_RESTART: &str = "Laisse les VM arrêtées ensuite";
 const KEY: &str = "Nom du réglage";
+const CHAOS_TO: &str = "Seulement vers ces machines du même lab (par défaut : tout le trafic)";
 const CHAOS_TARGETS: &str =
     "Id ou nom de la VM, ou une panne (`web/2`) (par défaut : le lab du Virtumfile, sinon toutes les VM)";
 
@@ -152,6 +156,14 @@ const ARGS: &[(&str, &str, &str)] = &[
     ("chaos slow-disk", "vm", VM_REF_SHORT),
     ("chaos slow-disk", "iops", "Opérations d'entrée-sortie par seconde, au plus"),
     ("chaos slow-disk", "bps", "Octets par seconde, au plus : k, m, g (ex. `1m`)"),
+    ("chaos latency", "vm", VM_REF_SHORT),
+    ("chaos latency", "delay", "Délai ajouté : ms, s, min (ex. `200ms`)"),
+    ("chaos latency", "jitter", "Variation aléatoire autour du délai (ex. `50ms`)"),
+    ("chaos latency", "to", CHAOS_TO),
+    ("chaos loss", "vm", VM_REF_SHORT),
+    ("chaos loss", "percent", "Part des paquets perdus, de 0,1 à 100 (ex. `10`)"),
+    ("chaos loss", "to", CHAOS_TO),
+    ("chaos partition", "vms", "Machines du même lab (au moins deux)"),
     ("chaos status", "targets", CHAOS_TARGETS),
     ("chaos status", "file", FILE),
     ("chaos heal", "targets", CHAOS_TARGETS),
