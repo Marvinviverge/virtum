@@ -1,8 +1,12 @@
 //! `virtum chaos run <chaos.yml>` : plusieurs pannes d'un lab appliquées d'un coup.
 //!
 //! Tout est validé avant d'appliquer quoi que ce soit (schéma, valeurs, machines du lab,
-//! état des VM) ; les erreurs citent la ligne du fichier. Les pannes réseau dans l'invité
-//! passent en premier (elles ont besoin de SSH), puis celles de l'hôte, gel en dernier.
+//! état des VM) ; les erreurs citent la ligne du fichier. Les pannes sont posées dans
+//! l'ordre du fichier, à une exception près : sur une machine, une panne de l'hôte (débit,
+//! disque, coupure, gel) écrite avant une panne réseau dans l'invité (latence, perte,
+//! partition) passe juste après elle, parce que celle-ci se pose par SSH, qu'une coupure ou
+//! un gel bloqueraient et qu'un débit ou un disque très bridés ralentiraient. Chaque
+//! report est annoncé.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -115,26 +119,89 @@ pub(crate) enum Wanted {
 }
 
 impl Wanted {
-    /// Ordre d'application : réseau dans l'invité, débit, disque, coupure, gel.
-    fn rank(&self) -> u8 {
+    /// Machines où la panne se pose par SSH : réseau dans l'invité.
+    fn over_ssh(&self) -> Vec<&str> {
         match self {
-            Self::Partition(_) => 0,
-            Self::One { fault, .. } => match fault {
-                Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => 0,
-                Fault::Bandwidth { .. } => 1,
-                Fault::SlowDisk { .. } => 2,
-                Fault::Disconnect => 3,
-                Fault::Freeze | Fault::Crash => 4,
+            Self::Partition(names) => names.iter().map(String::as_str).collect(),
+            Self::One { machine, fault } => match fault {
+                Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => {
+                    vec![machine.as_str()]
+                }
+                _ => Vec::new(),
             },
         }
     }
+
+    /// Machine dont la panne, posée sur l'hôte, gênerait le SSH.
+    fn on_host(&self) -> Option<&str> {
+        match self {
+            Self::One { machine, fault } => match fault {
+                Fault::Bandwidth { .. }
+                | Fault::SlowDisk { .. }
+                | Fault::Disconnect
+                | Fault::Freeze
+                | Fault::Crash => Some(machine.as_str()),
+                _ => None,
+            },
+            Self::Partition(_) => None,
+        }
+    }
+}
+
+/// Panne validée, à sa place dans l'ordre d'application.
+#[derive(Debug)]
+pub(crate) struct Planned {
+    pub line: usize,
+    pub wanted: Wanted,
+    /// Ligne de la panne invité après laquelle celle-ci a été reportée.
+    pub after: Option<usize>,
+}
+
+/// Ordre du fichier, sauf les pannes de l'hôte d'une machine, reportées juste après la
+/// dernière panne invité qui suit sur cette machine.
+fn plan(wanted: Vec<(usize, Wanted)>) -> Vec<Planned> {
+    // Pour chaque panne : (place, reportée, rang dans le fichier) et ligne de la panne invité.
+    let keys: Vec<((usize, bool, usize), Option<usize>)> = wanted
+        .iter()
+        .enumerate()
+        .map(|(i, (_, w))| {
+            let later = w.on_host().and_then(|machine| {
+                wanted
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .rfind(|(_, (_, other))| other.over_ssh().contains(&machine))
+                    .map(|(j, (line, _))| (j, *line))
+            });
+            match later {
+                Some((j, line)) => ((j, true, i), Some(line)),
+                None => ((i, false, i), None),
+            }
+        })
+        .collect();
+    let mut planned: Vec<_> = keys
+        .into_iter()
+        .zip(wanted)
+        .map(|((key, after), (line, wanted))| {
+            (
+                key,
+                Planned {
+                    line,
+                    wanted,
+                    after,
+                },
+            )
+        })
+        .collect();
+    planned.sort_by_key(|(key, _)| *key);
+    planned.into_iter().map(|(_, p)| p).collect()
 }
 
 #[derive(Debug)]
 pub(crate) struct Parsed {
     pub duration: Option<Duration>,
-    /// `(ligne, panne)`, dans l'ordre d'application.
-    pub wanted: Vec<(usize, Wanted)>,
+    /// Dans l'ordre d'application.
+    pub planned: Vec<Planned>,
 }
 
 /// Lit et valide le fichier ; `label` sert aux messages, `machines` sont celles du lab.
@@ -278,8 +345,10 @@ pub(crate) fn parse(text: &str, label: &str, machines: &[String]) -> Result<Pars
         }
         wanted.push((line, Wanted::One { machine, fault }));
     }
-    wanted.sort_by_key(|(_, w)| w.rank());
-    Ok(Parsed { duration, wanted })
+    Ok(Parsed {
+        duration,
+        planned: plan(wanted),
+    })
 }
 
 /// Panne prête à appliquer.
@@ -292,6 +361,8 @@ pub(crate) struct Step {
     /// Ligne du fichier, pour les messages.
     pub line: usize,
     pub action: Action,
+    /// Report après une panne invité : `(sa ligne, machine)`, à annoncer.
+    pub deferred: Option<(usize, String)>,
 }
 
 pub(crate) struct Scenario {
@@ -342,7 +413,13 @@ pub(crate) async fn load(path: &Path, virtumfile_path: Option<PathBuf>) -> Resul
         Ok(t)
     };
     let mut steps = Vec::new();
-    for (line, wanted) in parsed.wanted {
+    for Planned {
+        line,
+        wanted,
+        after,
+    } in parsed.planned
+    {
+        let deferred = after.zip(wanted.on_host().map(String::from));
         let action = match wanted {
             Wanted::Partition(names) => {
                 Action::Partition(names.iter().map(|n| target(n)).collect::<Result<_>>()?)
@@ -357,7 +434,11 @@ pub(crate) async fn load(path: &Path, virtumfile_path: Option<PathBuf>) -> Resul
                 Action::One(target(&machine)?, fault)
             }
         };
-        steps.push(Step { line, action });
+        steps.push(Step {
+            line,
+            action,
+            deferred,
+        });
     }
     Ok(Scenario {
         duration: parsed.duration,
@@ -393,14 +474,23 @@ faults:
 ";
         let parsed = parse(text, "chaos.yml", &machines()).unwrap();
         assert_eq!(parsed.duration, Some(Duration::from_secs(600)));
-        let lines: Vec<usize> = parsed.wanted.iter().map(|(l, _)| *l).collect();
+        let order: Vec<(usize, Option<usize>)> =
+            parsed.planned.iter().map(|p| (p.line, p.after)).collect();
         assert_eq!(
-            lines,
-            [4, 5, 6, 7, 10, 8, 3],
-            "réseau invité d'abord, gel en dernier"
+            order,
+            [
+                (4, None),
+                (5, None),
+                (6, None),
+                (3, Some(6)),
+                (7, None),
+                (8, None),
+                (10, None)
+            ],
+            "ordre du fichier, gel de cache reporté après la partition qui le vise"
         );
         assert_eq!(
-            parsed.wanted[0].1,
+            parsed.planned[0].wanted,
             Wanted::One {
                 machine: "web".into(),
                 fault: Fault::Latency {
@@ -411,7 +501,7 @@ faults:
             }
         );
         assert_eq!(
-            parsed.wanted[1].1,
+            parsed.planned[1].wanted,
             Wanted::One {
                 machine: "web".into(),
                 fault: Fault::Loss {
@@ -421,8 +511,42 @@ faults:
             }
         );
         assert_eq!(
-            parsed.wanted[2].1,
+            parsed.planned[2].wanted,
             Wanted::Partition(vec!["db".into(), "cache".into()])
+        );
+    }
+
+    #[test]
+    fn only_what_blocks_ssh_is_moved() {
+        let order = |text: &str| -> Vec<(usize, Option<usize>)> {
+            parse(text, "chaos.yml", &machines())
+                .unwrap()
+                .planned
+                .iter()
+                .map(|p| (p.line, p.after))
+                .collect()
+        };
+        // Machines différentes, ou panne invité déjà posée : rien ne bouge.
+        assert_eq!(
+            order(
+                "faults:\n  - freeze: { machine: db }\n  - latency: { machine: web, delay: 10ms, to: [db] }\n  - disconnect: { machine: web }\n"
+            ),
+            [(2, None), (3, None), (4, None)]
+        );
+        // Deux pannes de l'hôte avant deux pannes invité de web : après la dernière, dans
+        // l'ordre du fichier ; le disque de db ne bouge pas.
+        assert_eq!(
+            order(
+                "faults:\n  - disconnect: { machine: web }\n  - slow-disk: { machine: db, iops: 50 }\n  - bandwidth: { machine: web, rate: 1mbit }\n  - loss: { machine: web, percent: 5 }\n  - partition: [web, cache]\n  - freeze: { machine: cache }\n"
+            ),
+            [
+                (3, None),
+                (5, None),
+                (6, None),
+                (2, Some(6)),
+                (4, Some(6)),
+                (7, None)
+            ]
         );
     }
 

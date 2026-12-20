@@ -11,6 +11,11 @@
 # Dans un autre terminal : virtum chaos status -f examples/Virtumfile
 # Ctrl-C lève tout tout de suite ; sinon, levée automatique au bout de duration.
 #
+# Les pannes sont posées dans l'ordre du fichier. Seule exception : sur une même machine,
+# un freeze, disconnect, bandwidth ou slow-disk écrit avant une latency, une loss ou une
+# partition passe juste après elle, car ces trois-là se posent par SSH dans la VM. Virtum
+# l'annonce.
+#
 # Variante : remplacer les trois pannes par une partition, qui coupe web et db l'une de
 # l'autre (nginx répond toujours sur http://127.0.0.1:18098) :
 #   - partition: [web, db]

@@ -232,6 +232,14 @@ async fn run_scenario(
     let names = names().await?;
     let mut applied: Vec<Applied> = Vec::new();
     for step in scenario.steps {
+        if let Some((after, machine)) = &step.deferred {
+            crate::verr!(
+                fr: "{}:{} posée après la ligne {after} : celle-ci passe par SSH dans {machine}.",
+                en: "{}:{} applied after line {after}: that one goes through SSH into {machine}.",
+                path.display(),
+                step.line
+            );
+        }
         let result = match step.action {
             super::scenario::Action::One(target, fault) => {
                 super::apply(&target, fault).await.map(|a| vec![a])

@@ -192,15 +192,20 @@ rtt="$(rtt_ms)"; echo "rtt ca → cb après heal : $rtt ms"
 no_fault "panne --duration non levée"
 vm_ssh "$ca_id" "$ca_ip" "ping -c 2 -W 2 -q $cb_ip" > /dev/null || fail "cb injoignable après --duration"
 
-# Scénario : validé, appliqué, levé à l'échéance du fichier.
+# Scénario : validé, appliqué, levé à l'échéance du fichier. Le gel de ca, écrit avant
+# la latence de ca (posée par SSH), passe après elle, et c'est annoncé.
 cat > "$lab/chaos.yml" <<'EOF'
 duration: 3s
 faults:
+  - freeze: { machine: ca }
   - latency: { machine: ca, delay: 100ms, to: [cb] }
   - slow-disk: { machine: cb, iops: 50 }
 EOF
-"$VIRTUM" chaos run "$lab/chaos.yml" -f "$lab/Virtumfile"
+"$VIRTUM" chaos run "$lab/chaos.yml" -f "$lab/Virtumfile" 2> "$WORK/run.log" || { cat "$WORK/run.log"; fail "scénario refusé"; }
+cat "$WORK/run.log"
+grep -q "chaos.yml:3 .*4" "$WORK/run.log" || fail "report du gel non annoncé"
 no_fault "scénario non levé"
+virsh -c qemu:///system domstate "$ca_id" | grep -q running || fail "ca toujours gelée après le scénario"
 printf 'faults:\n  - freeze: { machine: cc }\n' > "$lab/bad.yml"
 if "$VIRTUM" chaos run "$lab/bad.yml" -f "$lab/Virtumfile" 2> "$WORK/bad.log"; then fail "scénario invalide accepté"; fi
 grep -q "bad.yml:2" "$WORK/bad.log" || { cat "$WORK/bad.log"; fail "erreur de scénario sans numéro de ligne"; }
