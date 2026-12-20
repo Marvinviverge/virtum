@@ -160,8 +160,62 @@ fn bandwidth_args(rate: Option<Rate>) -> String {
     rate.map_or(0, Rate::kib_per_sec).to_string()
 }
 
+/// Cartes de la définition active (`virsh dumpxml`) qui ont un `<bandwidth>`, recopiées
+/// sans lui : de quoi les rendre à libvirt par `update-device --live`.
+fn interfaces_without_bandwidth(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<interface ") {
+        let Some(len) = rest[start..].find("</interface>") else {
+            break;
+        };
+        let end = start + len + "</interface>".len();
+        let iface = &rest[start..end];
+        rest = &rest[end..];
+        let Some(bw) = iface.find("<bandwidth") else {
+            continue;
+        };
+        let after = &iface[bw..];
+        let bw_len = if let Some(close) = after.find("</bandwidth>") {
+            close + "</bandwidth>".len()
+        } else if let Some(close) = after.find("/>") {
+            close + "/>".len()
+        } else {
+            continue;
+        };
+        out.push(format!("{}{}", &iface[..bw], &iface[bw + bw_len..]));
+    }
+    out
+}
+
+/// Retire la limite de débit. `domiftune` à 0 ne suffit pas : libvirt 10.0 (Ubuntu
+/// 24.04) laisse alors le filtre de sortie (`police` sur le qdisc `ingress` du vnet), et
+/// la VM reste bridée en émission sans que `domiftune` le montre. Rendre la carte sans
+/// `<bandwidth>` par `update-device --live` retire les deux sens.
+fn clear_bandwidth(vm_id: &str) -> Result<()> {
+    for iface in interfaces_without_bandwidth(&virsh(&["dumpxml", vm_id])?) {
+        let tmp = crate::fsutil::write_new_temp(
+            &std::env::temp_dir(),
+            &format!("virtum-{vm_id}-nic"),
+            iface.as_bytes(),
+        )?;
+        let result = virsh(&[
+            "update-device",
+            vm_id,
+            crate::command::path_arg(&tmp)?,
+            "--live",
+        ]);
+        let _ = std::fs::remove_file(&tmp);
+        result?;
+    }
+    Ok(())
+}
+
 pub(super) fn set_bandwidth(vm_id: &str, rate: Option<Rate>) -> Result<()> {
     ensure_live(vm_id)?;
+    if rate.is_none() {
+        return clear_bandwidth(vm_id);
+    }
     let kib = bandwidth_args(rate);
     for mac in nic_macs(vm_id)? {
         virsh(&[
@@ -272,6 +326,44 @@ outbound.average: 200\noutbound.peak  : 0\n";
     }
 
     #[test]
+    fn interfaces_lose_only_their_bandwidth() {
+        let xml = "<domain type='kvm'>
+  <devices>
+    <interface type='network'>
+      <mac address='52:54:00:8c:ad:37'/>
+      <source network='virtum-lab-demo' portid='268c' bridge='vbr1'/>
+      <bandwidth>
+        <inbound average='244'/>
+        <outbound average='244'/>
+      </bandwidth>
+      <target dev='vnet5'/>
+      <model type='virtio'/>
+    </interface>
+    <interface type='bridge'>
+      <mac address='52:54:00:00:00:02'/>
+      <source bridge='br0'/>
+    </interface>
+    <interface type='network'>
+      <mac address='52:54:00:00:00:03'/>
+      <bandwidth/>
+    </interface>
+  </devices>
+</domain>";
+        let ifaces = interfaces_without_bandwidth(xml);
+        assert_eq!(
+            ifaces.len(),
+            2,
+            "la carte bridge sans limite n'est pas touchée"
+        );
+        assert!(ifaces.iter().all(|i| !i.contains("bandwidth")));
+        assert!(ifaces[0].starts_with("<interface type='network'>"));
+        assert!(ifaces[0].ends_with("</interface>"));
+        assert!(ifaces[0].contains("<target dev='vnet5'/>") && ifaces[0].contains("portid='268c'"));
+        assert!(ifaces[1].contains("52:54:00:00:00:03"));
+        assert!(interfaces_without_bandwidth("<domain><devices/></domain>").is_empty());
+    }
+
+    #[test]
     fn disk_limit_readings() {
         let none = "total_bytes_sec: 0\nread_bytes_sec : 0\ntotal_iops_sec : 0\n";
         assert_eq!(parse_disk_limit(none), None);
@@ -312,6 +404,16 @@ outbound.average: 200\noutbound.peak  : 0\n";
         assert_eq!(readings(&vm).unwrap().bandwidth, Some(rate));
         set_bandwidth(&vm, None).unwrap();
         assert_eq!(readings(&vm).unwrap().bandwidth, None);
+        // Rien ne reste sur l'hôte, pas même le filtre de sortie (qdisc ingress du vnet).
+        let iflist = virsh(&["domiflist", &vm]).unwrap();
+        for dev in iflist.split_whitespace().filter(|w| w.starts_with("vnet")) {
+            let out = std::process::Command::new("tc")
+                .args(["qdisc", "show", "dev", dev])
+                .output()
+                .unwrap();
+            let qdiscs = String::from_utf8_lossy(&out.stdout);
+            assert!(!qdiscs.contains("ingress"), "{dev} : {qdiscs}");
+        }
 
         let limit = DiskLimit {
             iops: Some(50),
