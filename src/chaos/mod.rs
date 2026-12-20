@@ -609,7 +609,19 @@ pub struct StatusReport {
 /// Pannes enregistrées dans `scope`, avec leur présence vérifiée.
 pub async fn status(scope: &Scope) -> Result<StatusReport> {
     let paths = config::ensure_layout().await?;
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
     let mut report = StatusReport::default();
+
+    // Premier passage : état enregistré, état de la VM et réglages du moteur ; accès SSH
+    // des machines dont l'arbre `tc` doit être relu.
+    struct Pending {
+        target: Target,
+        stored: Vec<StoredFault>,
+        state: Option<VmState>,
+        readings: Option<ChaosReadings>,
+        guest: Option<(guest::GuestAccess, String)>,
+    }
+    let mut pending = Vec::new();
     for (target, only) in scope_targets(&paths, scope).await? {
         let stored = match state::load(&target.instance_dir) {
             Ok(s) => s.faults,
@@ -634,13 +646,41 @@ pub async fn status(scope: &Scope) -> Result<StatusReport> {
         } else {
             None
         };
-        let has_guest = stored.iter().any(|f| f.fault.is_guest());
-        let iface = if has_guest && state == Some(VmState::Running) {
-            guest_iface(&paths, &target).await
+        let guest = if stored.iter().any(|f| f.fault.is_guest()) && state == Some(VmState::Running)
+        {
+            guest_access(&paths, &metadata, &target)
         } else {
             None
         };
-        let drops = stored
+        pending.push(Pending {
+            target,
+            stored,
+            state,
+            readings,
+            guest,
+        });
+    }
+
+    // Arbres `tc` relus en même temps : une connexion SSH par machine, en parallèle.
+    let ifaces: Vec<Option<guest::Iface>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pending
+            .iter()
+            .map(|p| {
+                p.guest
+                    .as_ref()
+                    .map(|(access, mac)| scope.spawn(move || guest::read_iface(access, mac)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.and_then(|h| h.join().ok().flatten()))
+            .collect()
+    });
+
+    for (p, iface) in pending.into_iter().zip(ifaces) {
+        let running = matches!(p.state, Some(VmState::Running | VmState::Paused));
+        let drops = p
+            .stored
             .iter()
             .filter_map(|f| match &f.fault {
                 Fault::Partition { peers, .. } => Some(peers.clone()),
@@ -649,16 +689,16 @@ pub async fn status(scope: &Scope) -> Result<StatusReport> {
             .flatten()
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        for f in stored {
+        for f in p.stored {
             let presence = if !f.fault.is_guest() {
-                presence(&f.fault, state.as_ref(), readings.as_ref())
+                presence(&f.fault, p.state.as_ref(), p.readings.as_ref())
             } else if !running {
                 FaultPresence::Missing
             } else {
                 guest::presence(&f.fault, iface.as_ref(), drops)
             };
             report.faults.push(ActiveFault {
-                target: target.clone(),
+                target: p.target.clone(),
                 stored: f,
                 presence,
             });
@@ -667,12 +707,15 @@ pub async fn status(scope: &Scope) -> Result<StatusReport> {
     Ok(report)
 }
 
-/// Arbre `tc` de la carte du lab, `None` si l'invité ne répond pas.
-async fn guest_iface(paths: &VirtumPaths, target: &Target) -> Option<guest::Iface> {
-    let metadata = metadata::load_metadata(&paths.metadata).await.ok()?;
-    let instance = metadata::find_instance(&metadata, &target.vm_id)?;
+/// Accès SSH et MAC de la carte du lab, `None` si la VM n'a pas d'adresse.
+fn guest_access(
+    paths: &VirtumPaths,
+    metadata: &Metadata,
+    target: &Target,
+) -> Option<(guest::GuestAccess, String)> {
+    let instance = metadata::find_instance(metadata, &target.vm_id)?;
     let access = guest::GuestAccess::new(&paths.keys, &target.instance_dir, instance).ok()?;
-    guest::read_iface(&access, &lab_mac(target).ok()?)
+    Some((access, lab_mac(target).ok()?))
 }
 
 /// Ordre de levée : dégel et lien d'abord (la VM doit tourner et répondre par SSH pour
