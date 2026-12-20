@@ -33,7 +33,9 @@ pub(crate) struct GuestAccess {
     key: std::path::PathBuf,
     user: String,
     host: String,
-    port: u16,
+    /// Port déclaré ; le port joignable est cherché à la connexion (sondage TCP, jusqu'à
+    /// 2 s par port si la VM ne répond pas), dans le fil de chaque machine.
+    configured_port: u16,
     opts: SshSessionOpts,
     label: String,
 }
@@ -51,11 +53,10 @@ impl GuestAccess {
                     en: "No IPv4 address recorded for '{label}'. Restart it: virtum stop {label}, then virtum start {label}",
                 )
             })?;
-        let configured = instance.ssh_port.unwrap_or(DEFAULT_SSH_PORT);
         Ok(Self {
             key: ssh::private_key_path(keys_dir),
             user: instance.user.clone(),
-            port: ssh::reachable_ssh_port(&host, configured),
+            configured_port: instance.ssh_port.unwrap_or(DEFAULT_SSH_PORT),
             host,
             opts: SshSessionOpts::new(instance_dir, false),
             label,
@@ -64,7 +65,13 @@ impl GuestAccess {
 
     fn exec(&self, remote: &str, stdin: Option<&[u8]>) -> Result<ExecOutput> {
         ssh::ssh_exec(
-            &self.key, &self.user, &self.host, self.port, remote, stdin, &self.opts,
+            &self.key,
+            &self.user,
+            &self.host,
+            ssh::reachable_ssh_port(&self.host, self.configured_port),
+            remote,
+            stdin,
+            &self.opts,
         )
     }
 }
