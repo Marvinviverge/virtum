@@ -11,7 +11,8 @@
 //! démarrage au boot, les ressources (RAM, vCPU), le réseau des labs, les baux et
 //! réservations DHCP, la recherche de l'adresse IP d'une VM, les disques, les instantanés,
 //! les images de base et le disque d'amorçage cloud-init, la définition des VM, les
-//! dossiers partagés, les ports redirigés et le diagnostic de l'hôte (`virtum doctor`).
+//! dossiers partagés, les ports redirigés, le diagnostic de l'hôte (`virtum doctor`) et
+//! les pannes provoquées côté hôte (`virtum chaos`).
 //! `tests/hypervisor_boundary.rs` liste ce qui appelle encore libvirt directement.
 
 use std::net::Ipv4Addr;
@@ -157,6 +158,89 @@ pub(crate) struct ImageInfo {
     pub expected_format: bool,
     /// L'image dépend d'une autre image (refusée comme image de base).
     pub has_base_image: bool,
+}
+
+/// Débit maximal d'une carte réseau, en Kio/s (l'unité de libvirt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rate {
+    kib_per_sec: u64,
+}
+
+impl Rate {
+    /// Débit en bits par seconde (`2mbit` → 2 000 000), arrondi au Kio/s inférieur, au
+    /// moins 1 Kio/s.
+    pub(crate) fn from_bits_per_sec(bits: u64) -> Self {
+        Self {
+            kib_per_sec: (bits / 8 / 1024).max(1),
+        }
+    }
+
+    // Lu dans les réglages du moteur : seul le moteur libvirt s'en sert.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn from_kib_per_sec(kib_per_sec: u64) -> Self {
+        Self {
+            kib_per_sec: kib_per_sec.max(1),
+        }
+    }
+
+    // Lu par le moteur libvirt seulement.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn kib_per_sec(self) -> u64 {
+        self.kib_per_sec
+    }
+}
+
+/// Limite du disque racine d'une VM : opérations et octets par seconde (lecture et
+/// écriture confondues). `None` : pas de limite sur ce critère.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DiskLimit {
+    pub iops: Option<u64>,
+    pub bytes_per_sec: Option<u64>,
+}
+
+/// Pannes que le moteur sait provoquer (`virtum chaos`) ; une panne absente est refusée
+/// clairement avant toute action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChaosCaps {
+    /// Coupure des cartes réseau ([`Hypervisor::set_link`]).
+    pub link: bool,
+    /// Gel ([`Hypervisor::pause`], [`Hypervisor::resume`]).
+    pub pause: bool,
+    /// Débit limité ([`Hypervisor::set_bandwidth`]).
+    pub bandwidth: bool,
+    /// Disque lent ([`Hypervisor::set_disk_limit`]).
+    pub disk_limit: bool,
+}
+
+impl ChaosCaps {
+    // Moteur libvirt (et faux moteur des tests).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) const ALL: Self = Self {
+        link: true,
+        pause: true,
+        bandwidth: true,
+        disk_limit: true,
+    };
+    // Moteur sans pannes (hors de Linux, et dans les tests).
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+    pub(crate) const NONE: Self = Self {
+        link: false,
+        pause: false,
+        bandwidth: false,
+        disk_limit: false,
+    };
+}
+
+/// Réglages de panne en place sur une VM en marche, lus dans le moteur (`virtum chaos
+/// status` vérifie ce que l'état enregistré annonce). Le gel se lit avec
+/// [`Hypervisor::state`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChaosReadings {
+    /// Au moins une carte a son lien coupé.
+    pub link_down: bool,
+    /// Débit limité d'au moins une carte (le plus bas des deux sens).
+    pub bandwidth: Option<Rate>,
+    pub disk_limit: Option<DiskLimit>,
 }
 
 /// Contrat d'un moteur de VM.
@@ -388,6 +472,33 @@ pub(crate) trait Hypervisor: Sync {
     /// Arrête les redirections de l'instance (sans erreur s'il n'y en a pas).
     fn stop_port_forwards(&self, instance_dir: &Path);
 
+    // --- Pannes provoquées (`virtum chaos`) ---------------------------------------
+    //
+    // Appliquées à la VM en marche seulement : rien n'est écrit dans sa définition, un
+    // arrêt de la VM efface tout. Chaque opération refuse une VM d'un autre Virtum et
+    // réussit si l'effet demandé est déjà en place.
+
+    /// Pannes que ce moteur sait provoquer.
+    fn chaos_capabilities(&self) -> ChaosCaps;
+
+    /// Lien de toutes les cartes réseau de la VM : coupé (`false`) ou rétabli (`true`).
+    fn set_link(&self, vm_id: &str, up: bool) -> Result<()>;
+
+    /// Gèle la VM (processeurs arrêtés, mémoire gardée).
+    fn pause(&self, vm_id: &str) -> Result<()>;
+
+    /// Reprend une VM gelée.
+    fn resume(&self, vm_id: &str) -> Result<()>;
+
+    /// Débit maximal de chaque carte, en entrée et en sortie ; `None` retire la limite.
+    fn set_bandwidth(&self, vm_id: &str, rate: Option<Rate>) -> Result<()>;
+
+    /// Limite du disque racine ; `None` (ou une limite vide) la retire.
+    fn set_disk_limit(&self, vm_id: &str, limit: Option<DiskLimit>) -> Result<()>;
+
+    /// Réglages de panne en place sur la VM en marche.
+    fn chaos_readings(&self, vm_id: &str) -> Result<ChaosReadings>;
+
     // --- Diagnostic -----------------------------------------------------------------
 
     /// Noms de toutes les VM connues du moteur (de Virtum ou non).
@@ -469,6 +580,67 @@ mod tests {
         assert!(hv.forwards_of(dir).is_none());
     }
 
+    /// Pannes côté hôte : appliquées à une VM en marche, lues, levées, effacées à l'arrêt ;
+    /// refusées pour une VM arrêtée ou d'un autre Virtum.
+    #[test]
+    fn fake_chaos_settings() {
+        let hv = fake::FakeHypervisor::install();
+        hv.add_vm("vm-1", fake::FakeVm::new(VmState::Running));
+        let engine = current();
+        assert_eq!(engine.chaos_capabilities(), ChaosCaps::ALL);
+
+        let rate = Rate::from_bits_per_sec(2_000_000);
+        assert_eq!(rate.kib_per_sec(), 244);
+        let limit = DiskLimit {
+            iops: Some(50),
+            bytes_per_sec: None,
+        };
+        engine.set_link("vm-1", false).unwrap();
+        engine.set_bandwidth("vm-1", Some(rate)).unwrap();
+        engine.set_disk_limit("vm-1", Some(limit)).unwrap();
+        engine.pause("vm-1").unwrap();
+        assert_eq!(engine.state("vm-1").unwrap(), VmState::Paused);
+        assert_eq!(
+            engine.chaos_readings("vm-1").unwrap(),
+            ChaosReadings {
+                link_down: true,
+                bandwidth: Some(rate),
+                disk_limit: Some(limit),
+            }
+        );
+
+        engine.resume("vm-1").unwrap();
+        engine.set_link("vm-1", true).unwrap();
+        engine.set_bandwidth("vm-1", None).unwrap();
+        engine
+            .set_disk_limit("vm-1", Some(DiskLimit::default()))
+            .unwrap();
+        assert_eq!(
+            engine.chaos_readings("vm-1").unwrap(),
+            ChaosReadings::default()
+        );
+
+        engine.set_link("vm-1", false).unwrap();
+        engine.kill("vm-1").unwrap();
+        assert!(hv.vm("vm-1").unwrap().chaos == ChaosReadings::default());
+        assert!(engine.set_link("vm-1", false).is_err(), "VM arrêtée");
+
+        let mut foreign = fake::FakeVm::new(VmState::Running);
+        foreign.foreign_owner = Some("autre".into());
+        hv.add_vm("vm-2", foreign);
+        assert!(engine.pause("vm-2").is_err(), "VM d'un autre Virtum");
+
+        hv.set_chaos_caps(ChaosCaps {
+            disk_limit: false,
+            ..ChaosCaps::ALL
+        });
+        assert!(!engine.chaos_capabilities().disk_limit);
+        assert!(
+            Rate::from_bits_per_sec(1).kib_per_sec() == 1,
+            "au moins 1 Kio/s"
+        );
+    }
+
     /// Hors de Linux, chaque opération refuse avec un message clair, sans paniquer.
     #[test]
     fn unsupported_engine_refuses_clearly() {
@@ -494,6 +666,9 @@ mod tests {
         });
         assert!(host.len() == 1 && !host[0].ok, "doctor échoue clairement");
         assert_eq!(hv.missing_tools(false, true).len(), 1, "plan bloque");
+        assert_eq!(hv.chaos_capabilities(), ChaosCaps::NONE);
+        assert!(hv.set_link("vm-1", false).is_err());
+        assert!(hv.chaos_readings("vm-1").is_err());
     }
 
     #[test]

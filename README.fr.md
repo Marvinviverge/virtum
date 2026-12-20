@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 20/12/2026 | **Pannes provoquées** (`virtum chaos`) : latence, perte, partition, débit, coupure, gel, arrêt brutal et disque lent sur un lab en marche, puis tout réparer d'une commande. |
 | [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 20/12/2026 | **Windows 11 (WSL2)** validé, Windows Famille compris ; une VM coupée brutalement juste après sa création ne perd plus son réseau. |
 | [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 28/11/2026 | **Ubuntu 22.04 et 26.04** validés : les VM démarrent avec un QEMU antérieur à 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 26/11/2026 | **Fedora et Arch Linux** validés ; ports corrigés sur les systèmes sans `which` ; dossiers partagés sur Arch. |
@@ -211,6 +212,7 @@ Exemple complet : [`examples/Virtumfile`](./examples/Virtumfile).
 | `snapshot create\|restore\|ls\|rm` | Instantanés d'une VM ou d'un lab entier |
 | `inventory`, `provision` | Inventaire et playbook Ansible du lab |
 | `open`, `close` | Pare-feu de l'hôte (ufw) pour les ports exposés au réseau local |
+| `chaos` | Pannes provoquées : latence, perte de paquets, partition, débit, coupure réseau, gel, arrêt brutal, disque lent |
 | `config` | Réglages de l'utilisateur : langue de la sortie |
 
 `virtum <commande> --help` détaille chaque option.
@@ -261,6 +263,24 @@ virtum snapshot rm avant-test
 ```
 
 Instantanés à froid des disques : les VM sont arrêtées le temps de l'opération puis relancées.
+
+### Pannes provoquées
+
+`virtum chaos` casse volontairement un lab en marche, pour voir comment vos services réagissent, puis remet tout en ordre :
+
+```bash
+virtum chaos latency web --delay 200ms --to db   # 200 ms de web vers db seulement
+virtum chaos partition db cache                  # db et cache ne se joignent plus
+virtum chaos freeze worker --duration 30s        # gelée 30 s, puis levée
+virtum chaos status                              # pannes actives, vérifiées sur place
+virtum chaos heal                                # tout lever
+```
+
+Aussi `loss`, `bandwidth`, `disconnect`, `crash` et `slow-disk`. `virtum chaos run chaos.yml` applique un scénario d'un coup ([exemple](examples/chaos.yml)) ; `status --json` donne un format stable pour les scripts.
+
+- Les pannes ne visent que des VM en marche et ne touchent jamais leur définition : arrêter, prendre un instantané ou détruire une VM les lève.
+- Latence, perte et partition sont posées dans l'invité avec `tc`, par le SSH de Virtum (l'invité doit avoir `sudo` et `iproute2`, comme les images du catalogue). Le SSH de Virtum n'est jamais ralenti : `status` et `heal` restent possibles.
+- Ces pannes servent à tester, pas à isoler : root dans l'invité peut les retirer.
 
 ### Autres options du Virtumfile
 

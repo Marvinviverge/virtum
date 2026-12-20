@@ -5,7 +5,8 @@
 # Couvre : doctor, VM seule (run, SSH à clé épinglée, stop, start, destroy), coupure brutale
 # juste après la création, lab d'exemple
 # (scripts/smoke-test-lab.sh : ports, ping entre VM), instantané de lab, dossiers partagés
-# (lecture seule imposée, rw visible sur l'hôte, ou refus clair si virtiofsd manque).
+# (lecture seule imposée, rw visible sur l'hôte, ou refus clair si virtiofsd manque), pannes
+# provoquées (latence, partition, gel, --duration, chaos run, heal, retour à la normale).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -151,6 +152,85 @@ else
   [[ "$(cat "$lab/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
   confirm "$VIRTUM" down -f "$lab/Virtumfile" --destroy --purge
 fi
+end
+
+step "Pannes provoquées (virtum chaos)"
+lab="$WORK/chaos"
+mkdir -p "$lab"
+cat > "$lab/Virtumfile" <<'EOF'
+name: ci-chaos
+subnet: 10.98.0.0/24
+machines:
+  ca:
+    os: debian-13
+    ram: 1024
+  cb:
+    os: ubuntu-26.04
+    ram: 1024
+EOF
+"$VIRTUM" up -f "$lab/Virtumfile"
+ca_id="$(vm_field ca 3)"; ca_ip="$(vm_field ca 7)"; cb_id="$(vm_field cb 3)"; cb_ip="$(vm_field cb 7)"
+rtt_ms() { vm_ssh "$ca_id" "$ca_ip" "ping -c 3 -q $cb_ip" | awk -F/ '/^rtt/ { print int($5) }'; }
+no_fault() { "$VIRTUM" chaos status -f "$lab/Virtumfile" | grep -q "^No active fault" || fail "$1"; }
+echo "rtt ca → cb avant : $(rtt_ms) ms"
+
+"$VIRTUM" chaos latency ca --delay 200ms --to cb
+rtt="$(rtt_ms)"; echo "rtt ca → cb avec 200 ms : $rtt ms"
+(( rtt >= 180 )) || fail "latence sans effet ($rtt ms)"
+"$VIRTUM" chaos status -f "$lab/Virtumfile" --json > "$WORK/chaos.json"
+python3 -I - "$WORK/chaos.json" <<'PY' || fail "status --json inattendu"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["version"] == 1, d
+[f] = d["faults"]
+assert (f["kind"], f["machine"], f["to"], f["presence"]) == ("latency", "ca", ["cb"], "present"), f
+assert f["params"]["delay_ms"] == 200, f
+PY
+
+"$VIRTUM" chaos partition ca cb
+if vm_ssh "$ca_id" "$ca_ip" "ping -c 2 -W 1 -q $cb_ip" > /dev/null; then fail "partition sans effet"; fi
+
+"$VIRTUM" chaos freeze cb
+virsh -c qemu:///system domstate "$cb_id" | grep -q paused || fail "cb n'est pas gelée"
+# Débit de ca : libvirt pose un filtre de sortie (qdisc ingress) sur son vnet.
+ca_vnet="$(virsh -c qemu:///system domiflist "$ca_id" | awk '$1 ~ /^vnet/ { print $1; exit }')"
+"$VIRTUM" chaos bandwidth ca --rate 2mbit
+/usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress || fail "bandwidth : pas de filtre de sortie sur $ca_vnet"
+"$VIRTUM" chaos status -f "$lab/Virtumfile"
+
+"$VIRTUM" chaos heal -f "$lab/Virtumfile"
+no_fault "pannes encore actives après heal"
+virsh -c qemu:///system domstate "$cb_id" | grep -q running || fail "cb toujours gelée après heal"
+if /usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress; then
+  /usr/sbin/tc filter show dev "$ca_vnet" parent ffff:
+  fail "filtre de sortie resté sur $ca_vnet après heal : ca encore bridée en émission"
+fi
+rtt="$(rtt_ms)"; echo "rtt ca → cb après heal : $rtt ms"
+(( rtt < 50 )) || fail "latence encore présente après heal ($rtt ms)"
+
+# --duration : levée automatique à l'échéance.
+"$VIRTUM" chaos loss ca --percent 100 --to cb --duration 3s
+no_fault "panne --duration non levée"
+vm_ssh "$ca_id" "$ca_ip" "ping -c 2 -W 2 -q $cb_ip" > /dev/null || fail "cb injoignable après --duration"
+
+# Scénario : validé, appliqué, levé à l'échéance du fichier. Le gel de ca, écrit avant
+# la latence de ca (posée par SSH), passe après elle, et c'est annoncé.
+cat > "$lab/chaos.yml" <<'EOF'
+duration: 3s
+faults:
+  - freeze: { machine: ca }
+  - latency: { machine: ca, delay: 100ms, to: [cb] }
+  - slow-disk: { machine: cb, iops: 50 }
+EOF
+"$VIRTUM" chaos run "$lab/chaos.yml" -f "$lab/Virtumfile" 2> "$WORK/run.log" || { cat "$WORK/run.log"; fail "scénario refusé"; }
+cat "$WORK/run.log"
+grep -q "chaos.yml:3 .*4" "$WORK/run.log" || fail "report du gel non annoncé"
+no_fault "scénario non levé"
+virsh -c qemu:///system domstate "$ca_id" | grep -q running || fail "ca toujours gelée après le scénario"
+printf 'faults:\n  - freeze: { machine: cc }\n' > "$lab/bad.yml"
+if "$VIRTUM" chaos run "$lab/bad.yml" -f "$lab/Virtumfile" 2> "$WORK/bad.log"; then fail "scénario invalide accepté"; fi
+grep -q "bad.yml:2" "$WORK/bad.log" || { cat "$WORK/bad.log"; fail "erreur de scénario sans numéro de ligne"; }
+confirm "$VIRTUM" down -f "$lab/Virtumfile" --destroy
 end
 
 step "État final"

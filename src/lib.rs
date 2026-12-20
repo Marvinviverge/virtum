@@ -1,6 +1,7 @@
 pub mod ansible;
 pub mod apply;
 pub mod bridge_network;
+pub mod chaos;
 pub mod cli;
 pub mod cloud_init;
 pub mod command;
@@ -106,6 +107,7 @@ fn dispatch(command: Commands) -> Result<()> {
             purge,
         } => lab::down(file, destroy, purge)?,
         Commands::Config { action } => user_config::command(action)?,
+        Commands::Chaos { action } => chaos::command(action)?,
         Commands::Snapshot { action } => match action {
             SnapshotAction::Create {
                 name,

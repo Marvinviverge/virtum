@@ -1,0 +1,26 @@
+# Scénario de pannes pour le lab d'exemple (examples/Virtumfile).
+#   virtum up -f examples/Virtumfile
+#   virtum chaos run examples/chaos.yml -f examples/Virtumfile
+#
+# Pendant les 2 minutes, on doit observer :
+# - depuis web, un ping vers db met environ 200 ms (±50 ms) au lieu de moins de 1 ms ;
+#   vers toute autre adresse, rien ne change ;
+# - environ 5 % des paquets de web vers db sont perdus ;
+# - le disque de db plafonne à 50 opérations par seconde ;
+# - virtum shell web reste rapide : le SSH de Virtum n'est jamais ralenti.
+# Dans un autre terminal : virtum chaos status -f examples/Virtumfile
+# Ctrl-C lève tout tout de suite ; sinon, levée automatique au bout de duration.
+#
+# Les pannes sont posées dans l'ordre du fichier. Seule exception : sur une même machine,
+# un freeze, disconnect, bandwidth ou slow-disk écrit avant une latency, une loss ou une
+# partition passe juste après elle, car ces trois-là se posent par SSH dans la VM. Virtum
+# l'annonce.
+#
+# Variante : remplacer les trois pannes par une partition, qui coupe web et db l'une de
+# l'autre (nginx répond toujours sur http://127.0.0.1:18098) :
+#   - partition: [web, db]
+duration: 2min
+faults:
+  - latency: { machine: web, delay: 200ms, jitter: 50ms, to: [db] }
+  - loss: { machine: web, percent: 5, to: [db] }
+  - slow-disk: { machine: db, iops: 50 }

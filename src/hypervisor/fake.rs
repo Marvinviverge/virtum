@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use anyhow::{bail, Result};
 
 use super::{
-    Definition, Hypervisor, ImageInfo, IpLookup, NetworkArgs, Nic, Resources, VmSpec, VmState,
+    ChaosCaps, ChaosReadings, Definition, DiskLimit, Hypervisor, ImageInfo, IpLookup, NetworkArgs,
+    Nic, Rate, Resources, VmSpec, VmState,
 };
 use crate::config::VirtumPaths;
 use crate::disk::DiskSize;
@@ -41,6 +42,8 @@ pub(crate) struct FakeVm {
     pub agent_ip: Option<String>,
     /// Identifiant d'un autre Virtum propriétaire de la VM.
     pub foreign_owner: Option<String>,
+    /// Réglages de panne (`virtum chaos`), effacés à l'arrêt comme sur un vrai moteur.
+    pub chaos: ChaosReadings,
 }
 
 impl FakeVm {
@@ -56,6 +59,7 @@ impl FakeVm {
             ip_candidates: Vec::new(),
             agent_ip: None,
             foreign_owner: None,
+            chaos: ChaosReadings::default(),
         }
     }
 }
@@ -89,6 +93,10 @@ pub(crate) struct FakeHypervisor {
     forwards: Mutex<BTreeMap<PathBuf, (String, Vec<PortForward>)>>,
     /// Opérations reçues, dans l'ordre (`"kill vm-1"`…), pour vérifier l'orchestration.
     calls: Mutex<Vec<String>>,
+    /// Pannes que le faux moteur sait provoquer ; `None` : toutes.
+    chaos_caps: Mutex<Option<ChaosCaps>>,
+    /// Les réglages de panne échouent (moteur qui refuse au dernier moment).
+    chaos_fails: Mutex<bool>,
 }
 
 /// Désactive le faux moteur à la fin de la portée.
@@ -175,6 +183,35 @@ impl FakeHypervisor {
         self.forwards.lock().unwrap().get(instance_dir).cloned()
     }
 
+    /// Limite les pannes que le faux moteur sait provoquer (moteur incomplet).
+    pub(crate) fn set_chaos_caps(&self, caps: ChaosCaps) {
+        *self.chaos_caps.lock().unwrap() = Some(caps);
+    }
+
+    /// Fait échouer les réglages de panne suivants.
+    pub(crate) fn fail_chaos(&self) {
+        *self.chaos_fails.lock().unwrap() = true;
+    }
+
+    /// Applique `f` aux réglages de panne d'une VM en marche (ou gelée), comme le vrai
+    /// moteur ; refuse une VM arrêtée, inconnue ou d'un autre Virtum.
+    fn with_live_chaos(&self, vm_id: &str, f: impl FnOnce(&mut FakeVm)) -> Result<()> {
+        if *self.chaos_fails.lock().unwrap() {
+            bail!("fake: réglage de panne refusé"); // i18n-ok : tests seulement
+        }
+        match self.vms.lock().unwrap().get_mut(vm_id) {
+            Some(vm) if vm.foreign_owner.is_some() => {
+                bail!("fake: {vm_id} appartient à un autre Virtum") // i18n-ok : tests seulement
+            }
+            Some(vm) if matches!(vm.state, VmState::Running | VmState::Paused) => {
+                f(vm);
+                Ok(())
+            }
+            Some(_) => bail!("fake: {vm_id} n'est pas en marche"), // i18n-ok : tests seulement
+            None => Err(missing(vm_id)),
+        }
+    }
+
     pub(crate) fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -203,6 +240,7 @@ impl Hypervisor for FakeHypervisor {
         self.record(format!("kill {vm_id}"));
         if let Some(vm) = self.vms.lock().unwrap().get_mut(vm_id) {
             vm.state = VmState::ShutOff;
+            vm.chaos = ChaosReadings::default();
         }
         Ok(())
     }
@@ -276,6 +314,7 @@ impl Hypervisor for FakeHypervisor {
         self.record(format!("shutdown {vm_id}"));
         if let Some(vm) = self.vms.lock().unwrap().get_mut(vm_id) {
             vm.state = VmState::ShutOff;
+            vm.chaos = ChaosReadings::default();
         }
         Ok(())
     }
@@ -630,6 +669,46 @@ impl Hypervisor for FakeHypervisor {
     fn stop_port_forwards(&self, instance_dir: &Path) {
         self.record(format!("stop_port_forwards {}", instance_dir.display()));
         self.forwards.lock().unwrap().remove(instance_dir);
+    }
+
+    fn chaos_capabilities(&self) -> ChaosCaps {
+        self.chaos_caps.lock().unwrap().unwrap_or(ChaosCaps::ALL)
+    }
+
+    fn set_link(&self, vm_id: &str, up: bool) -> Result<()> {
+        self.record(format!("set_link {vm_id} {up}"));
+        self.with_live_chaos(vm_id, |vm| vm.chaos.link_down = !up)
+    }
+
+    fn pause(&self, vm_id: &str) -> Result<()> {
+        self.record(format!("pause {vm_id}"));
+        self.with_live_chaos(vm_id, |vm| vm.state = VmState::Paused)
+    }
+
+    fn resume(&self, vm_id: &str) -> Result<()> {
+        self.record(format!("resume {vm_id}"));
+        self.with_live_chaos(vm_id, |vm| vm.state = VmState::Running)
+    }
+
+    fn set_bandwidth(&self, vm_id: &str, rate: Option<Rate>) -> Result<()> {
+        self.record(format!("set_bandwidth {vm_id} {rate:?}"));
+        self.with_live_chaos(vm_id, |vm| vm.chaos.bandwidth = rate)
+    }
+
+    fn set_disk_limit(&self, vm_id: &str, limit: Option<DiskLimit>) -> Result<()> {
+        self.record(format!("set_disk_limit {vm_id} {limit:?}"));
+        let limit = limit.filter(|l| *l != DiskLimit::default());
+        self.with_live_chaos(vm_id, |vm| vm.chaos.disk_limit = limit)
+    }
+
+    fn chaos_readings(&self, vm_id: &str) -> Result<ChaosReadings> {
+        match self.vms.lock().unwrap().get(vm_id) {
+            Some(vm) if matches!(vm.state, VmState::Running | VmState::Paused) => {
+                Ok(vm.chaos.clone())
+            }
+            Some(_) => bail!("fake: {vm_id} n'est pas en marche"), // i18n-ok : tests seulement
+            None => Err(missing(vm_id)),
+        }
     }
 
     fn vm_names(&self) -> Result<Vec<String>> {
