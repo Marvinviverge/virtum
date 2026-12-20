@@ -532,8 +532,7 @@ mod tests {
 
     #[test]
     fn base_image_becomes_read_only() {
-        let dir = std::env::temp_dir().join(format!("virtum-ro-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ro-test");
         fs::create_dir_all(&dir).unwrap();
         let image = dir.join("base.qcow2");
         fs::write(&image, b"qcow2").unwrap();

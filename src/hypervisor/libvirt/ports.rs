@@ -132,7 +132,6 @@ fn spawn_socat_forward(guest_ip: &str, pf: PortForward, bind: PortBind) -> Resul
             pf.host_port
         )
     })?;
-    let target = format!("TCP:{guest_ip}:{}", pf.guest_port);
     let accept_fd = socat_accepts_fd(socat_version());
     let mut cmd = Command::new("socat");
     cmd.stdin(Stdio::null())
@@ -141,11 +140,7 @@ fn spawn_socat_forward(guest_ip: &str, pf: PortForward, bind: PortBind) -> Resul
     if !accept_fd {
         // socat < 1.8 : il lie le port lui-même ; Virtum libère le sien juste avant.
         drop(listener);
-        cmd.arg(format!(
-            "TCP-LISTEN:{},bind={listen_addr},reuseaddr,fork",
-            pf.host_port
-        ))
-        .arg(&target);
+        cmd.args(socat_args(listen_addr, pf, guest_ip, false));
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
@@ -163,8 +158,7 @@ fn spawn_socat_forward(guest_ip: &str, pf: PortForward, bind: PortBind) -> Resul
         return confirm_socat_started(child, listen_addr, guest_ip, pf);
     }
     let fd = listener.as_raw_fd();
-    cmd.arg(format!("ACCEPT-FD:{SOCAT_LISTEN_FD},fork"))
-        .arg(&target);
+    cmd.args(socat_args(listen_addr, pf, guest_ip, true));
     unsafe {
         cmd.pre_exec(move || {
             // Le socket devient le descripteur 3 de socat, sans FD_CLOEXEC.
@@ -191,6 +185,32 @@ fn spawn_socat_forward(guest_ip: &str, pf: PortForward, bind: PortBind) -> Resul
     // socat détient maintenant le socket ; Virtum peut fermer sa copie.
     drop(listener);
     confirm_socat_started(child, listen_addr, guest_ip, pf)
+}
+
+/// Nombre maximal de connexions relayées à la fois par une redirection. socat crée un
+/// processus par connexion : sans plafond, des clients non fiables (autre compte local sur
+/// 127.0.0.1, machines du LAN avec `bind: lan`) épuiseraient les processus et la mémoire
+/// de l'utilisateur.
+const SOCAT_MAX_CHILDREN: u32 = 64;
+/// Délai de connexion vers l'invité pour chaque connexion relayée.
+const SOCAT_CONNECT_TIMEOUT_SECS: u32 = 10;
+
+/// Arguments de socat pour une redirection : adresse d'écoute (socket transmis par Virtum,
+/// ou port lié par socat) avec plafond de connexions, puis cible dans l'invité.
+fn socat_args(listen_addr: &str, pf: PortForward, guest_ip: &str, accept_fd: bool) -> [String; 2] {
+    let listen = if accept_fd {
+        format!("ACCEPT-FD:{SOCAT_LISTEN_FD},fork,max-children={SOCAT_MAX_CHILDREN}")
+    } else {
+        format!(
+            "TCP-LISTEN:{},bind={listen_addr},reuseaddr,fork,max-children={SOCAT_MAX_CHILDREN}",
+            pf.host_port
+        )
+    };
+    let target = format!(
+        "TCP:{guest_ip}:{},connect-timeout={SOCAT_CONNECT_TIMEOUT_SECS}",
+        pf.guest_port
+    );
+    [listen, target]
 }
 
 /// socat encore en vie après un court délai : la redirection écoute.
@@ -236,6 +256,11 @@ pub fn stop_instance_proxies(instance_dir: &Path) {
             for record in records {
                 let needle = format!(":{}", record.guest_port);
                 if crate::procs::signal_if_matches(record.pid, libc::SIGTERM, "socat", &needle) {
+                    // socat a été lancé avec setsid : son groupe porte son PID et contient
+                    // les relais en cours (un processus par connexion), arrêtés avec lui.
+                    unsafe {
+                        libc::kill(-(record.pid as i32), libc::SIGTERM);
+                    }
                     wait_for_exit(record.pid);
                 }
             }
@@ -257,6 +282,21 @@ fn wait_for_exit(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit run-5 : chaque redirection plafonne ses connexions simultanées et borne la
+    /// connexion vers l'invité.
+    #[test]
+    fn socat_args_bound_children_and_connect_time() {
+        let pf = PortForward {
+            host_port: 8080,
+            guest_port: 80,
+        };
+        for accept_fd in [true, false] {
+            let [listen, target] = socat_args("127.0.0.1", pf, "10.0.0.5", accept_fd);
+            assert!(listen.contains(",fork,max-children=64"), "{listen}");
+            assert_eq!(target, "TCP:10.0.0.5:80,connect-timeout=10");
+        }
+    }
 
     fn socat_installed() -> bool {
         Command::new("socat").arg("-V").output().is_ok()

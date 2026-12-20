@@ -1227,7 +1227,7 @@ machines:
 
     #[test]
     fn parses_mounts_shortcut_and_inheritance() {
-        let dir = std::env::temp_dir().join(format!("virtum-vf-mounts-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("vf-mounts");
         std::fs::create_dir_all(dir.join("backend")).unwrap();
         std::fs::create_dir_all(dir.join("common")).unwrap();
         let yaml = r#"
@@ -1358,7 +1358,7 @@ machines:
 
     #[test]
     fn writable_shares_must_not_contain_virtumfile_or_ansible_files() {
-        let dir = std::env::temp_dir().join(format!("virtum-share-ansible-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("share-ansible");
         for d in ["ansible/roles", "src", "data"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -1402,7 +1402,7 @@ machines:
 
     #[test]
     fn ansible_section_validation() {
-        let dir = std::env::temp_dir().join(format!("virtum-ansible-vf-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("ansible-vf");
         std::fs::create_dir_all(dir.join("pb")).unwrap();
         std::fs::write(dir.join("pb/site.yml"), "---\n").unwrap();
         std::fs::write(dir.join("pb/req.yml"), "---\n").unwrap();

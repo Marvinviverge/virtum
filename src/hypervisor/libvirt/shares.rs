@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn log_tail_keeps_the_last_lines_without_control_characters() {
-        let dir = std::env::temp_dir().join(format!("virtum-logtail-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("logtail");
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("virtiofs-src.log");
         assert_eq!(log_tail(&log, 3), None);

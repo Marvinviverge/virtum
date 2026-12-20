@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn find_in_finds_executables_only() {
-        let dir = std::env::temp_dir().join(format!("virtum-path-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("path");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("outil-exe");
         let plain = dir.join("outil-texte");

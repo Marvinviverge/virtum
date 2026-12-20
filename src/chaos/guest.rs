@@ -23,6 +23,12 @@ const MODULES: [&str; 4] = ["sch_prio", "sch_netem", "cls_u32", "act_gact"];
 /// Lecture de l'invité : texte fixe, sans valeur venue de l'utilisateur.
 /// `tc` passe par `sudo -n`, comme l'écriture : sous Debian, `/usr/sbin` n'est pas dans le
 /// `PATH` de l'utilisateur.
+/// Limites des échanges `tc` avec l'invité (lecture de l'arbre, application, levée).
+const GUEST_TC_LIMITS: ssh::ExecLimits = ssh::ExecLimits {
+    deadline: std::time::Duration::from_secs(60),
+    max_output: 1024 * 1024,
+};
+
 const READ_SCRIPT: &str = r#"printf 'conn %s\n' "$SSH_CONNECTION"
 sudo -n tc -V >/dev/null 2>&1 && echo tc-ok
 for m in sch_prio sch_netem cls_u32 act_gact; do sudo -n modprobe -n "$m" 2>/dev/null && echo "mod-ok $m"; done
@@ -63,8 +69,20 @@ impl GuestAccess {
         })
     }
 
+    /// Lecture ou écriture de l'arbre `tc` : réponse de quelques Kio, attendue en quelques
+    /// secondes. Un invité qui bloque ou répond sans fin est coupé : heal, status et lift
+    /// passent aux autres machines.
     pub(crate) fn exec(&self, remote: &str, stdin: Option<&[u8]>) -> Result<ExecOutput> {
-        ssh::ssh_exec(
+        self.exec_with(remote, stdin, GUEST_TC_LIMITS)
+    }
+
+    pub(crate) fn exec_with(
+        &self,
+        remote: &str,
+        stdin: Option<&[u8]>,
+        limits: ssh::ExecLimits,
+    ) -> Result<ExecOutput> {
+        ssh::ssh_exec_limited(
             &self.key,
             &self.user,
             &self.host,
@@ -72,6 +90,7 @@ impl GuestAccess {
             remote,
             stdin,
             &self.opts,
+            limits,
         )
     }
 }
