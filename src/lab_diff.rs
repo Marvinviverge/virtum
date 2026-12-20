@@ -5,15 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::config::VirtumPaths;
-use crate::disk::{
-    format_virtual_size_label, image_virtual_size_bytes, parse_disk_size, resize_cow_disk, DiskSize,
-};
+use crate::disk::{format_virtual_size_label, parse_disk_size, DiskSize};
 use crate::firewall;
+use crate::hypervisor::{self, NetworkArgs, Resources};
 use crate::lab_network;
-use crate::libvirt::{
-    destroy_domain, domain_exists, domain_is_active, domain_state, read_ram_vcpu_from_domain,
-    read_ram_vcpu_from_instance, redefine_domain_resources, undefine_domain,
-};
 use crate::metadata::{self, Instance};
 use crate::mounts::{self, ResolvedMount};
 use crate::port_forward::{self, PortBind, PortForward};
@@ -256,11 +251,12 @@ fn resource_drift(desired: u32, live: Option<u32>, local: Option<u32>) -> Option
 }
 
 /// RAM/vCPU de la définition libvirt, `None` si le domaine est absent ou illisible.
-fn live_ram_vcpu(vm_id: &str) -> Option<(u32, u32)> {
-    if !domain_exists(vm_id) {
+fn live_ram_vcpu(vm_id: &str) -> Option<Resources> {
+    let hv = hypervisor::current();
+    if !hv.exists(vm_id) {
         return None;
     }
-    match read_ram_vcpu_from_domain(vm_id) {
+    match hv.resources(vm_id) {
         Ok(values) => Some(values),
         Err(err) => {
             eprintln!(
@@ -369,14 +365,10 @@ pub fn diff_machine(
         });
     }
 
-    let local = if instance_dir.join("config.xml").is_file() {
-        Some(read_ram_vcpu_from_instance(instance_dir)?)
-    } else {
-        None
-    };
+    let local = hypervisor::current().stored_resources(instance_dir)?;
     let live = live_ram_vcpu(&instance.id);
     if let Some((from_mb, external)) =
-        resource_drift(spec.ram, live.map(|v| v.0), local.map(|v| v.0))
+        resource_drift(spec.ram, live.map(|v| v.ram_mb), local.map(|v| v.ram_mb))
     {
         changes.push(MachineChange::Memory {
             from_mb,
@@ -384,7 +376,8 @@ pub fn diff_machine(
             external,
         });
     }
-    if let Some((from, external)) = resource_drift(spec.cpu, live.map(|v| v.1), local.map(|v| v.1))
+    if let Some((from, external)) =
+        resource_drift(spec.cpu, live.map(|v| v.vcpus), local.map(|v| v.vcpus))
     {
         changes.push(MachineChange::Cpu {
             from,
@@ -397,7 +390,7 @@ pub fn diff_machine(
         let desired = parse_disk_size(desired_size)?;
         let disk_path = instance_dir.join("disk.qcow2");
         let current_label = if disk_path.is_file() {
-            format_virtual_size_label(image_virtual_size_bytes(&disk_path)?)
+            format_virtual_size_label(hypervisor::current().disk_size(&disk_path)?)
         } else {
             instance
                 .disk_size
@@ -479,7 +472,7 @@ fn disk_size_differs(disk_path: &Path, desired: &DiskSize) -> Result<bool> {
     if !disk_path.is_file() {
         return Ok(true);
     }
-    let current = image_virtual_size_bytes(disk_path)?;
+    let current = hypervisor::current().disk_size(disk_path)?;
     Ok(current != desired.bytes)
 }
 
@@ -845,14 +838,11 @@ async fn apply_machine(
         .changes
         .iter()
         .any(|c| matches!(c, MachineChange::StaticIp { to: Some(_), .. }));
-    let was_running = domain_exists(vm_id)
-        && domain_state(vm_id)
-            .map(|s| domain_is_active(&s))
-            .unwrap_or(false);
+    let was_running = hypervisor::current().is_active(vm_id);
 
     // Même nom de domaine qu'une VM d'un autre Virtum : ne rien arrêter ni redéfinir.
-    crate::ownership::ensure_domain_ours(vm_id, &instance_dir)?;
-    port_forward::stop_instance_proxies(&instance_dir);
+    hypervisor::current().ensure_ours(vm_id, &instance_dir)?;
+    hypervisor::current().stop_port_forwards(&instance_dir);
 
     if (needs_stop || ip_renew) && was_running {
         eprintln!(
@@ -863,9 +853,9 @@ async fn apply_machine(
             )
         );
         vm::stop_vm_async(instance.name.as_deref().unwrap_or(vm_id)).await?;
-    } else if needs_stop && domain_exists(vm_id) {
-        destroy_domain(vm_id)?;
-        undefine_domain(vm_id)?;
+    } else if needs_stop && hypervisor::current().exists(vm_id) {
+        hypervisor::current().kill(vm_id)?;
+        hypervisor::current().remove(vm_id)?;
     }
 
     let mut grow_guest = false;
@@ -880,7 +870,7 @@ async fn apply_machine(
                 let disk_path = instance_dir.join("disk.qcow2");
                 // L'image dont dépend ce disque, pas l'image actuelle de l'OS.
                 crate::vm::existing_base_image(&disk_path)?;
-                if resize_cow_disk(&disk_path, &size)? {
+                if hypervisor::current().resize_disk(&disk_path, &size)? {
                     grow_guest = true;
                 }
                 new_disk_label = Some(to_label.clone());
@@ -911,13 +901,17 @@ async fn apply_machine(
         .any(|c| matches!(c, MachineChange::Memory { .. } | MachineChange::Cpu { .. }));
     if needs_redefine {
         let net_cfg = virtumfile::resolve_machine_network(lab, &md.machine_name, lab_net)?;
-        redefine_domain_resources(
+        hypervisor::current().set_resources(
             &instance_dir,
             vm_id,
-            spec.ram,
-            spec.cpu,
-            net_cfg.libvirt_network.as_deref(),
-            net_cfg.bridge_host_interface.as_deref(),
+            Resources {
+                ram_mb: spec.ram,
+                vcpus: spec.cpu,
+            },
+            NetworkArgs {
+                network: net_cfg.libvirt_network.as_deref(),
+                bridge_interface: net_cfg.bridge_host_interface.as_deref(),
+            },
         )?;
         eprintln!(
             "{}",
@@ -985,11 +979,7 @@ async fn apply_machine(
         let inst = metadata::find_by_lab_machine(&meta, lab_name, &md.machine_name)
             .context(tr!(fr: "metadata après apply", en: "metadata after apply"))?;
         if let Some(ref ip) = inst.ip {
-            if domain_exists(vm_id)
-                && domain_state(vm_id)
-                    .map(|s| domain_is_active(&s))
-                    .unwrap_or(false)
-            {
+            if hypervisor::current().is_active(vm_id) {
                 let keys = ensure_ssh_keypair(&paths.keys)?;
                 eprintln!(
                     "{}",
@@ -1027,12 +1017,8 @@ async fn apply_machine(
         let inst = metadata::find_by_lab_machine(&meta, lab_name, &md.machine_name)
             .context(tr!(fr: "metadata pour socat", en: "metadata for socat"))?;
         if let Some(ref ip) = inst.ip {
-            if domain_exists(vm_id)
-                && domain_state(vm_id)
-                    .map(|s| domain_is_active(&s))
-                    .unwrap_or(false)
-            {
-                port_forward::start_instance_proxies(
+            if hypervisor::current().is_active(vm_id) {
+                hypervisor::current().start_port_forwards(
                     &instance_dir,
                     ip,
                     &desired_ports,
@@ -1048,11 +1034,7 @@ async fn apply_machine(
         let inst = metadata::find_by_lab_machine(&meta, lab_name, &md.machine_name)
             .context(tr!(fr: "metadata pour mounts SSH", en: "metadata for SSH mounts"))?;
         if let Some(ref ip) = inst.ip {
-            if domain_exists(vm_id)
-                && domain_state(vm_id)
-                    .map(|s| domain_is_active(&s))
-                    .unwrap_or(false)
-            {
+            if hypervisor::current().is_active(vm_id) {
                 let keys = ensure_ssh_keypair(&paths.keys)?;
                 eprintln!(
                     "{}",
@@ -1075,14 +1057,13 @@ async fn apply_machine(
     }
 
     // En dernier : un undefine/define plus haut efface l'autostart libvirt.
-    if domain_exists(vm_id) {
+    let hv = hypervisor::current();
+    if hv.exists(vm_id) {
         let meta = metadata::load_metadata(&paths.metadata).await?;
         if let Some(inst) = metadata::find_by_lab_machine(&meta, lab_name, &md.machine_name) {
-            let running = domain_state(vm_id)
-                .map(|s| domain_is_active(&s))
-                .unwrap_or(false);
+            let running = hv.state(vm_id).is_ok_and(|s| s.is_active());
             if inst.restart.is_none() && previous_restart.is_some() {
-                crate::libvirt::set_domain_autostart(vm_id, false)?;
+                hv.set_autostart(vm_id, false)?;
             }
             vm::sync_autostart(inst, running)?;
         }
@@ -1103,7 +1084,8 @@ fn apply_static_ip(
         fr: "`ip:` nécessite le réseau du lab (virtum-lab-*)",
         en: "`ip:` requires the lab network (virtum-lab-*)"
     ))?;
-    let mac = crate::libvirt::resolve_nic_mac(instance_dir, vm_id).with_context(|| {
+    let hv = hypervisor::current();
+    let mac = hv.nic_mac(instance_dir, vm_id).with_context(|| {
         tr!(
             fr: "MAC de la carte lab introuvable pour {vm_id}",
             en: "Lab NIC MAC address not found for {vm_id}"
@@ -1111,7 +1093,7 @@ fn apply_static_ip(
     })?;
     match ip {
         Some(ip) => {
-            lab_network::ensure_dhcp_reservation(net, &mac, hostname, ip)?;
+            hv.reserve_ip(net, &mac, hostname, ip)?;
             eprintln!(
                 "{}",
                 tr!(
@@ -1121,7 +1103,7 @@ fn apply_static_ip(
             );
         }
         None => {
-            lab_network::remove_dhcp_reservations(net, &mac)?;
+            hv.release_ips(net, &mac)?;
             eprintln!(
                 "{}",
                 tr!(
@@ -1203,16 +1185,20 @@ async fn apply_mounts_add(
         })
         .collect();
     mounts::ensure_not_nested_across_instances(paths, &new, &vf_dir).await?;
-    mounts::ensure_virtiofs_servers(&instance_dir, &mut state)?;
+    hypervisor::current().prepare_shares(&instance_dir, &mut state)?;
 
     let net_cfg = virtumfile::resolve_machine_network(lab, &md.machine_name, lab_net)?;
-    redefine_domain_resources(
+    hypervisor::current().set_resources(
         &instance_dir,
         vm_id,
-        spec.ram,
-        spec.cpu,
-        net_cfg.libvirt_network.as_deref(),
-        net_cfg.bridge_host_interface.as_deref(),
+        Resources {
+            ram_mb: spec.ram,
+            vcpus: spec.cpu,
+        },
+        NetworkArgs {
+            network: net_cfg.libvirt_network.as_deref(),
+            bridge_interface: net_cfg.bridge_host_interface.as_deref(),
+        },
     )?;
     eprintln!(
         "{}",
@@ -1469,6 +1455,82 @@ mod tests {
             diff.changes
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAM/vCPU : la définition du moteur prime sur celle du dossier d'instance, et un
+    /// écart entre les deux est signalé comme une modification faite hors de Virtum.
+    #[test]
+    fn resource_drift_reads_the_hypervisor() {
+        use crate::hypervisor::fake::{FakeHypervisor, FakeVm};
+        use crate::hypervisor::VmState;
+        let lab = crate::virtumfile::load_from_str(
+            "name: lab\nmachines:\n  db:\n    os: debian-12\n    ram: 2048\n    cpu: 2\n",
+        )
+        .unwrap();
+        let instance: Instance = serde_json::from_str(
+            r#"{"id":"vm-res","name":"db","os":"debian-12","status":"stopped","user":"virtum",
+                "hostname":"db","lab_name":"lab","machine_name":"db",
+                "created_at":"2026-11-30T09:00:00Z"}"#,
+        )
+        .unwrap();
+        // live_ram_vcpu lit la VM de metadata (`instance.id`).
+        let vm_id = instance.id.clone();
+        let dir = Path::new("/nonexistent/instances/vm-res");
+        let spec = &lab.machines["db"];
+        let memory = |diff: &MachineDiff| {
+            diff.changes.iter().find_map(|c| match c {
+                MachineChange::Memory {
+                    from_mb, external, ..
+                } => Some((*from_mb, *external)),
+                _ => None,
+            })
+        };
+        let cpu_changed = |diff: &MachineDiff| {
+            diff.changes
+                .iter()
+                .any(|c| matches!(c, MachineChange::Cpu { .. }))
+        };
+
+        // Domaine absent : seule la définition locale compte.
+        let hv = FakeHypervisor::install();
+        hv.store_resources(
+            dir,
+            Resources {
+                ram_mb: 1024,
+                vcpus: 2,
+            },
+        );
+        let diff = diff_machine(&lab, "db", spec, &instance, dir).unwrap();
+        assert_eq!(memory(&diff), Some((1024, false)));
+        assert!(!cpu_changed(&diff));
+
+        // Domaine présent, modifié hors de Virtum (4 Gio) : écart signalé comme externe.
+        let mut vm = FakeVm::new(VmState::ShutOff);
+        vm.resources = Resources {
+            ram_mb: 4096,
+            vcpus: 2,
+        };
+        hv.add_vm(&vm_id, vm);
+        let diff = diff_machine(&lab, "db", spec, &instance, dir).unwrap();
+        assert_eq!(memory(&diff), Some((4096, true)));
+
+        // Tout est aligné : aucune modification de ressources.
+        hv.store_resources(
+            dir,
+            Resources {
+                ram_mb: 2048,
+                vcpus: 2,
+            },
+        );
+        let mut vm = FakeVm::new(VmState::ShutOff);
+        vm.resources = Resources {
+            ram_mb: 2048,
+            vcpus: 2,
+        };
+        hv.add_vm(&vm_id, vm);
+        let diff = diff_machine(&lab, "db", spec, &instance, dir).unwrap();
+        assert_eq!(memory(&diff), None);
+        assert!(!cpu_changed(&diff));
     }
 
     #[test]

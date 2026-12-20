@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::command::{path_arg, run_command};
 use crate::config;
-use crate::libvirt::SLIRP_GUEST_IPV4;
+use crate::metadata::LEGACY_SLIRP_GUEST_IPV4 as SLIRP_GUEST_IPV4;
 use crate::metadata::{self, Instance, InstanceStatus};
 use crate::mounts::{MountSshStep, ResolvedMount};
 use crate::tr;

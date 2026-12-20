@@ -11,6 +11,10 @@ use crate::port_forward::{PortBind, PortForward};
 use crate::tr;
 use crate::virtumfile::{MountSpec, RestartPolicy};
 
+/// Adresse des VM de l'ancien mode SLIRP (créées avant le réseau `default`), encore
+/// possible dans un metadata.json ancien.
+pub const LEGACY_SLIRP_GUEST_IPV4: &str = "10.0.2.15";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstanceStatus {

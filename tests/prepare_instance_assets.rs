@@ -1,10 +1,12 @@
-//! Integration: SSH key, cloud-init files, COW disk and ISO for a new instance.
+//! Integration: SSH key and cloud-init files for a new instance.
+//!
+//! The COW disk and the cloud-init ISO are built by the VM engine (internal to the crate):
+//! see the tests of `src/hypervisor/libvirt/disk.rs`.
 
 use std::fs;
 
-use virtum::cloud_init::{build_cloud_init_iso, write_meta_data, write_user_data, GuestUser};
+use virtum::cloud_init::{write_meta_data, write_user_data, GuestUser};
 use virtum::config;
-use virtum::disk::create_cow_disk;
 use virtum::images::{ensure_image, resolve_image};
 use virtum::ssh::{
     ensure_ssh_keypair, generate_guest_host_key, pin_guest_host_key, read_public_key,
@@ -46,39 +48,6 @@ async fn prepare_instance_assets_without_base_image_download() {
     let known_hosts = fs::read_to_string(instance_dir.join("known_hosts")).unwrap();
     assert_eq!(known_hosts, format!("{vm_id} {}\n", host_key.public_key));
     write_meta_data(&instance_dir, vm_id, vm_id).unwrap();
-
-    if std::process::Command::new("cloud-localds")
-        .arg("--help")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        build_cloud_init_iso(&instance_dir).unwrap();
-        assert!(instance_dir.join("cloud-init.iso").is_file());
-    }
-
-    if std::process::Command::new("qemu-img")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        let base = paths.images.join("debian-12.qcow2");
-        virtum::command::run_command(
-            "qemu-img",
-            &[
-                "create",
-                "-f",
-                "qcow2",
-                virtum::command::path_arg(&base).unwrap(),
-                "32M",
-            ],
-        )
-        .unwrap();
-        let disk = instance_dir.join("disk.qcow2");
-        create_cow_disk(&base, &disk, None).unwrap();
-        assert!(disk.is_file());
-    }
 }
 
 #[tokio::test]

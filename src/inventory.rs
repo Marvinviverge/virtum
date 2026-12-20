@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::cli::InventoryFormat;
 use crate::config::{self, VirtumPaths};
-use crate::libvirt::{domain_exists, domain_is_active, domain_state};
+use crate::hypervisor;
 use crate::metadata::{self, Instance, Metadata};
 use crate::ssh::{self, SshSessionOpts};
 use crate::tr;
@@ -225,10 +225,7 @@ pub fn render_yaml(inv: &Inventory) -> Result<String> {
 }
 
 fn is_domain_running(inst: &Instance) -> bool {
-    domain_exists(&inst.id)
-        && domain_state(&inst.id)
-            .map(|s| domain_is_active(&s))
-            .unwrap_or(false)
+    hypervisor::current().is_active(&inst.id)
 }
 
 /// Inventaire du lab avec l'état réel des VM (libvirt) ; erreur si aucun hôte.
@@ -354,6 +351,21 @@ mod tests {
             metadata: root.join("metadata.json"),
         };
         (lab, metadata, paths)
+    }
+
+    /// L'état réel vient du moteur de VM, pas de metadata.json.
+    #[test]
+    fn running_state_comes_from_the_hypervisor() {
+        use crate::hypervisor::fake::{FakeHypervisor, FakeVm};
+        use crate::hypervisor::VmState;
+        let (_, metadata, _) = fixture();
+        let by_id = |id: &str| metadata.instances.iter().find(|i| i.id == id).unwrap();
+        let hv = FakeHypervisor::install();
+        hv.add_vm("vm-cp", FakeVm::new(VmState::Running));
+        hv.add_vm("vm-n1", FakeVm::new(VmState::ShutOff));
+        assert!(is_domain_running(by_id("vm-cp")));
+        assert!(!is_domain_running(by_id("vm-n1")), "metadata dit running");
+        assert!(!is_domain_running(by_id("vm-n2")), "absente du moteur");
     }
 
     #[test]

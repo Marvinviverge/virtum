@@ -2,7 +2,8 @@
 # Test d'intégration avec de vraies VM, sans interaction : lancé par la CI (job « vm ») sur
 # Ubuntu 22.04 et 24.04, et utilisable à la main sur un hôte prêt (virtum doctor OK).
 #   VIRTUM_BIN=/usr/bin/virtum scripts/ci-integration.sh
-# Couvre : doctor, VM seule (run, SSH à clé épinglée, stop, start, destroy), lab d'exemple
+# Couvre : doctor, VM seule (run, SSH à clé épinglée, stop, start, destroy), coupure brutale
+# juste après la création, lab d'exemple
 # (scripts/smoke-test-lab.sh : ports, ping entre VM), instantané de lab, dossiers partagés
 # (lecture seule imposée, rw visible sur l'hôte, ou refus clair si virtiofsd manque).
 set -euo pipefail
@@ -64,6 +65,18 @@ ip="$(vm_field ci-vm 7)"
 confirm "$VIRTUM" destroy ci-vm
 if "$VIRTUM" ps -a | grep -q "^ci-vm "; then fail "ci-vm toujours listée après destroy"; fi
 [[ ! -d "$STATE/instances/$id" ]] || fail "dossier d'instance encore présent"
+end
+
+step "Coupure brutale juste après la création"
+# Régression : cloud-init écrit la configuration réseau au premier démarrage ; sans `sync`
+# avant « VM prête », une coupure aussitôt après la perdait et la VM redémarrait sans IP.
+"$VIRTUM" run --name ci-cut --os debian-13
+id="$(vm_field ci-cut 3)"
+virsh -c qemu:///system destroy "$id"
+"$VIRTUM" start ci-cut || fail "ci-cut ne redémarre pas après une coupure brutale"
+ip="$(vm_field ci-cut 7)"
+[[ "$(vm_ssh "$id" "$ip" hostname)" == ci-cut ]] || fail "SSH impossible après la coupure"
+confirm "$VIRTUM" destroy ci-cut
 end
 
 step "Lab d'exemple (smoke-test-lab.sh)"

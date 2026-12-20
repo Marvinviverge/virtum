@@ -7,8 +7,7 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-use crate::command::run_command;
-use crate::libvirt_access;
+use crate::hypervisor;
 use crate::tr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +19,8 @@ enum DigestAlgo {
 #[derive(Debug, Clone, Copy)]
 struct OsImageSpec {
     id: &'static str,
+    /// Architecture de l'image, au sens des distributions (`amd64`, `arm64`).
+    arch: &'static str,
     filename: &'static str,
     url: &'static str,
     digest: &'static str,
@@ -36,6 +37,7 @@ struct OsImageSpec {
 const OS_REGISTRY: &[OsImageSpec] = &[
     OsImageSpec {
         id: "debian-12",
+        arch: "amd64",
         filename: "debian-12-20261117.qcow2",
         url: "https://cloud.debian.org/images/cloud/bookworm/20261117-2665/debian-12-generic-amd64-20261117-2665.qcow2",
         digest: "d597a8b422a0fa7f7cf1a0477d23be7f7514f32e57ccb8d0c69156e1be4a7e1712fb64aee6298520d70aa573b801d0cfe3392ab5de39829728760c0cf99ef4ec",
@@ -44,6 +46,7 @@ const OS_REGISTRY: &[OsImageSpec] = &[
     },
     OsImageSpec {
         id: "debian-13",
+        arch: "amd64",
         filename: "debian-13-20261116.qcow2",
         url: "https://cloud.debian.org/images/cloud/trixie/20261116-2664/debian-13-generic-amd64-20261116-2664.qcow2",
         digest: "e53a93ef33f828ceed0e7278c2cc2753bdc7d5098fbfae15bd64b6d878db350ea3744247763a1c8ecb6b4019a0f623c38caf6038ad6f9c357fb4e01493ddf1a3",
@@ -52,6 +55,7 @@ const OS_REGISTRY: &[OsImageSpec] = &[
     },
     OsImageSpec {
         id: "ubuntu-24.04",
+        arch: "amd64",
         filename: "ubuntu-24.04-20261017.qcow2",
         url: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img",
         digest: "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
@@ -60,6 +64,7 @@ const OS_REGISTRY: &[OsImageSpec] = &[
     },
     OsImageSpec {
         id: "ubuntu-26.04",
+        arch: "amd64",
         filename: "ubuntu-26.04.qcow2",
         url: "https://cloud-images.ubuntu.com/releases/26.04/release-20261108/ubuntu-26.04-server-cloudimg-amd64.img",
         digest: "7b90593f5532b49b7e3fe3d2743f0d1f0d822e5b07cebcd8e00c0df8069ecab9",
@@ -78,9 +83,26 @@ pub struct ResolvedImage {
     source_label: &'static str,
 }
 
-/// Liste des identifiants `os` supportés (Virtumfile, `run`, `pull`).
+/// Architecture des images à utiliser sur cet hôte (`amd64` sur x86_64, `arm64` sur ARM).
+fn host_image_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// Liste des identifiants `os` supportés sur cet hôte (Virtumfile, `run`, `pull`).
 pub fn supported_os_ids() -> Vec<&'static str> {
-    OS_REGISTRY.iter().map(|s| s.id).collect()
+    os_ids_for(host_image_arch())
+}
+
+fn os_ids_for(arch: &str) -> Vec<&'static str> {
+    OS_REGISTRY
+        .iter()
+        .filter(|s| s.arch == arch)
+        .map(|s| s.id)
+        .collect()
 }
 
 fn format_supported_os_list() -> String {
@@ -89,8 +111,12 @@ fn format_supported_os_list() -> String {
 
 /// Maps `--os` / `virtum pull <os>` to local path, download URL and pinned digest.
 pub fn resolve_image(os: &str, images_dir: &Path) -> Result<ResolvedImage> {
+    resolve_image_for(os, images_dir, host_image_arch())
+}
+
+fn resolve_image_for(os: &str, images_dir: &Path, arch: &str) -> Result<ResolvedImage> {
     let os = os.trim();
-    for spec in OS_REGISTRY {
+    for spec in OS_REGISTRY.iter().filter(|s| s.arch == arch) {
         if spec.id == os {
             return Ok(ResolvedImage {
                 os: os.to_string(),
@@ -101,6 +127,14 @@ pub fn resolve_image(os: &str, images_dir: &Path) -> Result<ResolvedImage> {
                 source_label: spec.source_label,
             });
         }
+    }
+    if OS_REGISTRY.iter().any(|s| s.id == os) {
+        bail!(tr!(
+            fr: "Pas encore d'image {os} pour l'architecture {arch} de cet hôte (images \
+                 disponibles : amd64).",
+            en: "No {os} image yet for this host's {arch} architecture (available images: \
+                 amd64)."
+        ));
     }
     bail!(tr!(
         fr: "OS non supporté: '{os}'. OS disponibles : {}.",
@@ -157,7 +191,7 @@ async fn ensure_image_download(image: &ResolvedImage) -> Result<PathBuf> {
     crate::verr!("URL: {}", image.url); // i18n-ok : identique dans les deux langues
 
     download_and_verify(image, &tmp_path).await?;
-    validate_qcow2_with_qemu_img(&tmp_path).await?;
+    validate_downloaded_format(&tmp_path).await?;
 
     fs::rename(&tmp_path, &image.local_path)
         .await
@@ -288,10 +322,12 @@ impl DynDigest for Sha256 {
     }
 }
 
-async fn validate_qcow2_with_qemu_img(path: &Path) -> Result<()> {
-    let output = run_command("qemu-img", &["info", crate::command::path_arg(path)?])?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains("file format: qcow2") {
+/// Format de l'image téléchargée, vérifié par le moteur de VM ; fichier supprimé sinon.
+async fn validate_downloaded_format(path: &Path) -> Result<()> {
+    if !hypervisor::current()
+        .image_info(path, false)?
+        .expected_format
+    {
         fs::remove_file(path).await.ok();
         bail!(tr!(
             fr: "qemu-img info n'a pas confirmé le format qcow2 pour {}",
@@ -323,19 +359,15 @@ async fn validate_base_image(image: &ResolvedImage) -> Result<()> {
             path.display()
         ));
     }
-    let output = run_command("qemu-img", &["info", "-U", crate::command::path_arg(path)?])?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains("file format: qcow2") {
+    let info = hypervisor::current().image_info(path, true)?;
+    if !info.expected_format {
         bail!(tr!(
             fr: "qemu-img info n'a pas confirmé le format qcow2 pour {}",
             en: "qemu-img info did not confirm the qcow2 format for {}",
             path.display()
         ));
     }
-    if stdout
-        .lines()
-        .any(|l| l.trim_start().starts_with("backing file:"))
-    {
+    if info.has_base_image {
         bail!(tr!(
             fr: "L'image en cache {} déclare un fichier de base qcow2 : refusée. Supprimez-la puis \
              relancez `virtum pull`.",
@@ -441,7 +473,7 @@ fn hash_file(path: &Path, algo: DigestAlgo) -> Result<String> {
 /// Base image readable by the system libvirt QEMU user (group `libvirt`, mode 664).
 async fn set_libvirt_image_access(path: &Path) -> Result<()> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || libvirt_access::set_image_file_for_libvirt(&path))
+    tokio::task::spawn_blocking(move || hypervisor::current().prepare_base_image(&path))
         .await
         .context("spawn_blocking set_image_file_for_libvirt")??; // i18n-ok : libellé technique interne
     Ok(())
@@ -492,6 +524,28 @@ mod tests {
         assert!(msg.contains("non supporté"));
         assert!(msg.contains("debian-12"));
         assert!(msg.contains("ubuntu-24.04"));
+    }
+
+    #[test]
+    fn images_follow_the_host_architecture() {
+        assert_eq!(os_ids_for("amd64"), supported_os_ids_on_amd64());
+        assert!(os_ids_for("arm64").is_empty());
+        let dir = Path::new("/var/lib/virtum/images");
+        assert!(resolve_image_for("debian-13", dir, "amd64").is_ok());
+        let err = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            resolve_image_for("debian-13", dir, "arm64")
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(err.contains("debian-13") && err.contains("arm64"), "{err}");
+        let err = resolve_image_for("arch-linux", dir, "amd64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("arch-linux"), "{err}");
+    }
+
+    fn supported_os_ids_on_amd64() -> Vec<&'static str> {
+        vec!["debian-12", "debian-13", "ubuntu-24.04", "ubuntu-26.04"]
     }
 
     #[test]

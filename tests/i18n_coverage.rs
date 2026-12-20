@@ -1,7 +1,7 @@
 //! Garde-fou de la v1.4 : tout message affiché par Virtum existe en français et en anglais.
 //!
 //! Un message bilingue s'écrit `tr!(fr: "…", en: "…")` (ou `verr!`/`vout!` sous la même
-//! forme). Ce test analyse `src/*.rs` et signale :
+//! forme). Ce test analyse les fichiers `.rs` de `src/` (sous-dossiers compris) et signale :
 //! - une chaîne contenant du texte passée directement à `bail!`, `anyhow!`, `ensure!`,
 //!   `.context(`, `.with_context(`, `verr!`, `vout!`, `println!`, `eprintln!`, `print!`,
 //!   `eprint!` ;
@@ -307,18 +307,34 @@ fn forced_files() -> Vec<String> {
         .collect()
 }
 
+/// Fichiers `.rs` de `dir` et de ses sous-dossiers, triés.
+fn rust_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(rust_files(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
 #[test]
 fn every_message_is_bilingual() {
     let forced = forced_files();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut report = Vec::new();
     let mut seen = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    for path in rust_files(&dir) {
+        // Chemin depuis `src/` (`vm.rs`, `hypervisor/mod.rs`).
+        let name = path
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         seen.push(name.clone());
         if EXEMPT.contains(&name.as_str())
             || (TOLERATED.contains(&name.as_str()) && !forced.contains(&name))

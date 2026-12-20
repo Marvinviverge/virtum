@@ -35,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 2026-12-20 | **Windows 11 (WSL2)** validated, Windows Home included; a VM powered off abruptly right after creation no longer loses its network. |
 | [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 2026-11-28 | **Ubuntu 22.04 and 26.04** validated: VMs start on QEMU older than 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 2026-11-26 | **Fedora and Arch Linux** validated; ports fixed on systems without `which`; shared folders on Arch. |
 | [**1.4.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.0) · 2026-11-24 | **Virtum in English or French**, help included, following the system language; `virtum config set language en` to choose. |
@@ -74,6 +75,18 @@ If the VM is itself on a `192.168.122.0/24` network (libvirt's `default` network
 virsh -c qemu:///system net-dumpxml default | sed 's/192\.168\.122\./192.168.123./g' > default.xml
 virsh -c qemu:///system net-define default.xml && virsh -c qemu:///system net-start default
 ```
+
+**Windows 11 (WSL2)**: Virtum runs as is in an Ubuntu distribution under WSL2, with the `.deb` package and the steps below, Windows Home included. It needs Windows 11 (KVM inside WSL2 relies on nested virtualization) and a CPU with virtualization enabled in the BIOS/UEFI. Validated with Virtum 1.4.2 on Windows 11 Home 26H2, WSL 2.6.1 and Ubuntu 24.04: VMs, labs with provisioning and Ansible, ports reachable from Windows (`http://localhost:<port>`), snapshots and `rw` shared folders, including for a lab stored on `C:` (`/mnt/c/…`). Creating a VM takes as long as on native Linux (14 s). Two settings are required in `%USERPROFILE%\.wslconfig`, otherwise WSL shuts down a few seconds after the last terminal closes, and your VMs with it:
+
+```ini
+[general]
+instanceIdleTimeout=-1
+
+[wsl2]
+vmIdleTimeout=-1
+```
+
+Then, in PowerShell: `wsl --shutdown`. WSL then stays up until the next `wsl --shutdown` or Windows restart. `virtum doctor` checks these settings. If a network refuses to start ("Network is already in use by interface …"), the distribution restarted without the WSL VM: restart WSL with `wsl --shutdown`. The bridge network (`network: bridge`) does not reach the local network, and `bind: lan` is not supported (the relevant firewall is Windows').
 
 ### From a release (recommended)
 
