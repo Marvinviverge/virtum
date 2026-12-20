@@ -470,7 +470,7 @@ fn hash_file(path: &Path, algo: DigestAlgo) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
-/// Base image readable by the system libvirt QEMU user (group `libvirt`, mode 664).
+/// Base image readable by the system libvirt QEMU user (group `libvirt`, then mode 444).
 async fn set_libvirt_image_access(path: &Path) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || hypervisor::current().prepare_base_image(&path))

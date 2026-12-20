@@ -438,10 +438,9 @@ pub fn socket_path_for(instance_dir: &Path, name: &str) -> PathBuf {
 /// propriétaire n'est filtré ni par virtiofsd ni par le noyau ; `--killpriv-v2` n'efface ces
 /// bits qu'à l'écriture). Les partages imbriqués étant refusés, la racine est le seul chemin
 /// d'accès ; elle ne doit être traversable par personne d'autre :
-/// - entrée ACL nommée donnant `x` à un autre compte ou groupe : partage refusé (choix
+/// - entrée ACL nommée donnant `x` à un autre compte ou à un groupe : partage refusé (choix
 ///   délibéré de l'utilisateur, on ne l'efface pas) ;
-/// - accès « autres » : retiré ;
-/// - accès groupe : retiré si le groupe du dossier contient un autre compte.
+/// - accès groupe et « autres » : toujours retirés (mode 0700 au plus).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -471,11 +470,10 @@ pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
     }
 
     let mode = meta.permissions().mode() & 0o7777;
-    let shared_group = crate::share_access::group_has_other_members(meta.gid(), uid);
-    let mut remove = 0o007;
-    if shared_group {
-        remove |= 0o070;
-    }
+    // Seul l'utilisateur courant a besoin de la racine (virtiofsd tourne sous son compte).
+    // On retire toujours groupe et « autres » : décider selon les membres du groupe
+    // demanderait une énumération NSS qui n'est ni fiable ni sûre entre threads.
+    let remove = 0o077;
     if mode & remove == 0 {
         return Ok(());
     }
@@ -499,16 +497,13 @@ pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
             shared.display()
         )
     })?;
-    let who = if shared_group {
-        tr!(fr: "« autres » et groupe partagé", en: "'other' and shared group")
-    } else {
-        tr!(fr: "« autres »", en: "'other'")
-    };
     crate::verr!(
-        fr: "Volume '{name}' : accès {who} retiré sur {} ({mode:o} → {new_mode:o}), pour qu'aucun \
-         autre compte local n'atteigne les fichiers déposés par l'invité.",
-        en: "Volume '{name}': {who} access removed on {} ({mode:o} → {new_mode:o}), so that no \
-         other local account can reach the files dropped by the guest.",
+        fr: "Volume '{name}' : accès du groupe et des « autres » retiré sur {} \
+         ({mode:o} → {new_mode:o}), pour qu'aucun autre compte local n'atteigne les fichiers \
+         déposés par l'invité.",
+        en: "Volume '{name}': group and 'other' access removed on {} \
+         ({mode:o} → {new_mode:o}), so that no other local account can reach the files \
+         dropped by the guest.",
         shared.display()
     );
     Ok(())
@@ -1201,7 +1196,8 @@ mod tests {
         fs::set_permissions(&share, fs::Permissions::from_mode(0o2775)).unwrap();
         restrict_share_root("share", &share).unwrap();
         let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o2770);
+        // Le bit setgid du dossier est gardé ; groupe et « autres » perdent tout.
+        assert_eq!(mode, 0o2700);
         // Idempotent.
         restrict_share_root("share", &share).unwrap();
         let _ = fs::remove_dir_all(d);
@@ -1233,29 +1229,22 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
-    /// Audit : l'accès groupe est retiré quand le groupe du dossier contient d'autres comptes.
+    /// Audit : l'accès groupe est toujours retiré, sans énumérer les membres du groupe
+    /// (l'énumération NSS n'est ni fiable avec un annuaire ni sûre entre threads).
     #[test]
-    fn share_root_loses_shared_group_access() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn share_root_always_loses_group_access() {
+        use std::os::unix::fs::PermissionsExt;
         let d = scratch("share-group");
         let share = d.join("share");
         fs::create_dir_all(&share).unwrap();
-        // kvm contient souvent libvirt-qemu ; ignoré si on n'en est pas membre.
-        let chgrp_ok = std::process::Command::new("chgrp")
-            .arg("kvm")
-            .arg(&share)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if chgrp_ok {
-            fs::set_permissions(&share, fs::Permissions::from_mode(0o775)).unwrap();
-            let gid = fs::metadata(&share).unwrap().gid();
-            let shared =
-                crate::share_access::group_has_other_members(gid, crate::fsutil::current_uid());
-            restrict_share_root("share", &share).unwrap();
-            let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode, if shared { 0o700 } else { 0o770 });
-        }
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o775)).unwrap();
+        restrict_share_root("share", &share).unwrap();
+        let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o750)).unwrap();
+        restrict_share_root("share", &share).unwrap();
+        let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
         let _ = fs::remove_dir_all(d);
     }
 
