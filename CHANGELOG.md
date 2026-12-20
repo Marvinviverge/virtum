@@ -2,6 +2,18 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Sécurité
+
+Correctifs des cinq constats de gravité moyenne d'un nouvel audit de la 1.5.0.
+
+- **`ansible.requirements`** : chaque source est lue comme ansible-galaxy la lit (préfixes `git+`, suffixes `,version` et `#fragment`, noms nus, URL `file://` avec hôte ou encodée) et refusée si elle est dans un partage `rw` ou en contient un. Une source qui a la forme d'un chemin mais reste introuvable est refusée, et les fichiers `include:` sont vérifiés. ansible-galaxy tourne désormais dans le dossier du Virtumfile : un `./ansible.cfg` du dossier courant n'est plus lu.
+- **Copie Ansible** : un lien qui sort du dossier du playbook est copié comme un lien interne, au lieu de rester un lien actif. Un partage `rw` atteint derrière lui, même par un lien imbriqué, est omis.
+- **Stockage dans `~/.virtum`** : le disque et l'ISO cloud-init de chaque VM (qui contient sa clé privée d'hôte) passent en 0660, sans aucun droit pour les autres comptes. Les VM existantes sont corrigées à leur prochain démarrage.
+- **Racine des partages** : groupe et « autres » sont toujours retirés (0700), sans chercher qui appartient au groupe. Cette énumération n'était fiable ni avec un annuaire (AD, LDAP), ni avec `virtum up --parallel`. Une entrée ACL de groupe nommée sur la racine fait refuser le partage.
+- **Journal de virtiofsd** : vidé à chaque démarrage et plafonné à 1 Mio. virtiofsd 1.10 (Ubuntu 24.04) écrit deux lignes par fichier créé dans un partage : un invité pouvait remplir le disque.
+
 ## [1.5.0] - 2026-12-20
 
 ### Nouveautés

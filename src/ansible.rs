@@ -238,24 +238,27 @@ async fn run_inherited(mut cmd: tokio::process::Command) -> Result<i32> {
     Ok(status.code().unwrap_or(130))
 }
 
-/// Chemins locaux candidats cités par un fichier requirements (sources `type: dir|file`,
-/// rôles `src: ./…`, `file://…`) : toute chaîne qui ressemble à un chemin.
+/// Chaînes d'un fichier requirements qui peuvent désigner une source, avec la clé qui les
+/// porte. Les clés qui ne citent jamais de source (`version`, `type`, `scm`) sont omises,
+/// ainsi que le `name` d'un rôle qui a un `src` (c'est alors le nom installé).
 ///
 /// Un fichier illisible est refusé plutôt qu'ignoré : sinon le contrôle des partages
 /// serait sauté alors qu'ansible-galaxy, plus tolérant, pourrait encore le lire.
-fn requirements_local_paths(content: &str) -> Result<Vec<String>> {
-    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+fn requirements_strings(content: &str) -> Result<Vec<(Option<String>, String)>> {
+    fn walk(v: &serde_json::Value, key: Option<&str>, out: &mut Vec<(Option<String>, String)>) {
         match v {
-            serde_json::Value::String(s) => {
-                let s = s.trim();
-                let s = s.strip_prefix("file://").unwrap_or(s);
-                if s.starts_with('/') || s.starts_with('.') || s.starts_with('~') || s.contains('/')
-                {
-                    out.push(s.to_string());
+            serde_json::Value::String(s) => out.push((key.map(str::to_string), s.clone())),
+            serde_json::Value::Array(seq) => seq.iter().for_each(|x| walk(x, key, out)),
+            serde_json::Value::Object(map) => {
+                let has_src = map.contains_key("src");
+                for (k, x) in map {
+                    let skip = matches!(k.as_str(), "version" | "type" | "scm")
+                        || (k == "name" && has_src);
+                    if !skip {
+                        walk(x, Some(k), out);
+                    }
                 }
             }
-            serde_json::Value::Array(seq) => seq.iter().for_each(|x| walk(x, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|x| walk(x, out)),
             _ => {}
         }
     }
@@ -264,42 +267,218 @@ fn requirements_local_paths(content: &str) -> Result<Vec<String>> {
         en: "ansible.requirements: unreadable YAML, local sources cannot be checked"
     ))?;
     let mut out = Vec::new();
-    walk(&v, &mut out);
+    walk(&v, None, &mut out);
     Ok(out)
 }
 
-/// Refuse une source locale de `requirements` située dans un partage inscriptible :
-/// ansible-galaxy l'installerait dans `~/.ansible`, d'où ansible-playbook la chargerait.
-/// Les chemins relatifs sont résolus depuis le dossier courant, celui du Virtumfile et
-/// celui du fichier requirements (les trois bases possibles pour ansible-galaxy).
+/// Façons dont ansible-galaxy, ou le git qu'il lance, peut lire une source sur le disque.
+#[derive(Debug, PartialEq)]
+struct LocalSource {
+    /// Chemins à vérifier : la chaîne normalisée, puis sans sa partie `,version` ou
+    /// `#fragment` (ansible-galaxy les retire des sources SCM).
+    spellings: Vec<PathBuf>,
+    /// La chaîne a la forme d'un chemin (`/`, `.`, `~`, une barre oblique, `file://`) :
+    /// introuvable, elle est refusée au lieu d'être ignorée.
+    explicit: bool,
+}
+
+/// Normalise une chaîne comme ansible-galaxy : préfixe `git+`/`hg+` retiré, URL `file://`
+/// lue comme git la lit (partie hôte ignorée, chemin décodé), `~` développé. `None` pour
+/// une source distante : URL d'un autre schéma, ou `hôte:chemin` (scp, `git@hôte:dépôt`).
+fn local_source(raw: &str, home: Option<&Path>) -> Option<LocalSource> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let s = if lower.starts_with("git+") {
+        &s[4..]
+    } else if lower.starts_with("hg+") {
+        &s[3..]
+    } else {
+        s
+    };
+    let mut explicit = false;
+    let path = if let Some(i) = s.find("://") {
+        if !s[..i].eq_ignore_ascii_case("file") {
+            return None;
+        }
+        explicit = true;
+        let rest = &s[i + 3..];
+        match rest.find('/') {
+            Some(j) => percent_decode(&rest[j..]),
+            // `file://hôte` sans chemin : rien de vérifiable, refusé comme introuvable.
+            None => {
+                return Some(LocalSource {
+                    spellings: Vec::new(),
+                    explicit,
+                })
+            }
+        }
+    } else {
+        if let Some(colon) = s.find(':') {
+            if !s[..colon].contains('/') {
+                return None;
+            }
+        }
+        s.to_string()
+    };
+    explicit |= path.starts_with('/')
+        || path.starts_with('.')
+        || path.starts_with('~')
+        || path.contains('/');
+    let mut forms = vec![path.clone()];
+    for cut in [&[','][..], &['#'][..], &[',', '#'][..]] {
+        if let Some(i) = path.find(cut) {
+            forms.push(path[..i].to_string());
+        }
+    }
+    let mut spellings: Vec<PathBuf> = Vec::new();
+    for form in forms {
+        if form.is_empty() {
+            continue;
+        }
+        let expanded = match (form.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ if form == "~" => home
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| form.clone().into()),
+            _ => PathBuf::from(&form),
+        };
+        if !spellings.contains(&expanded) {
+            spellings.push(expanded);
+        }
+    }
+    Some(LocalSource {
+        spellings,
+        explicit,
+    })
+}
+
+/// Décode les séquences `%XX` d'un chemin d'URL (les autres octets restent tels quels).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Profondeur maximale des fichiers `include:` suivis dans un requirements.
+const REQUIREMENTS_INCLUDE_DEPTH: usize = 4;
+/// Taille maximale d'un fichier `include:` relu.
+const REQUIREMENTS_INCLUDE_MAX_BYTES: u64 = 1 << 20;
+
+/// Refuse une source locale de `requirements` située dans un partage inscriptible, ou qui
+/// en contient un (un dossier `type: dir` est copié en entier, `type: subdirs` parcouru) :
+/// ansible-galaxy installerait dans `~/.ansible` du code écrit par l'invité, que
+/// ansible-playbook chargerait. Chaque source est lue comme ansible-galaxy la lit
+/// ([`local_source`]) et résolue depuis chacune des bases ; une source qui a la forme d'un
+/// chemin mais reste introuvable est refusée (rien ne prouve qu'elle est hors des partages).
+/// Les fichiers `include:` (listes de rôles) sont relus et vérifiés de la même façon.
 fn ensure_requirements_sources_outside_shares(
     content: &str,
     bases: &[PathBuf],
     shares: &[(String, PathBuf)],
 ) -> Result<()> {
-    for raw in requirements_local_paths(content)? {
-        let candidates: Vec<PathBuf> = if Path::new(&raw).is_absolute() {
-            vec![PathBuf::from(&raw)]
-        } else {
-            bases.iter().map(|b| b.join(&raw)).collect()
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_requirements_sources(content, bases, shares, home.as_deref(), 0)
+}
+
+fn check_requirements_sources(
+    content: &str,
+    bases: &[PathBuf],
+    shares: &[(String, PathBuf)],
+    home: Option<&Path>,
+    depth: usize,
+) -> Result<()> {
+    for (key, raw) in requirements_strings(content)? {
+        let Some(source) = local_source(&raw, home) else {
+            continue;
         };
-        for c in candidates {
-            let resolved = c.canonicalize().unwrap_or(c);
-            if let Some((label, share)) = shares.iter().find(|(_, s)| resolved.starts_with(s)) {
-                bail!(tr!(
-                    fr: "ansible.requirements : la source locale '{raw}' ({}) est dans le partage \
-                     inscriptible '{label}' ({}) : ansible-galaxy installerait du code écrit \
-                     par l'invité. Retirez `rw` de ce partage ou déplacez la source.",
-                    en: "ansible.requirements: local source '{raw}' ({}) is in the writable \
-                     share '{label}' ({}): ansible-galaxy would install code written \
-                     by the guest. Remove `rw` from this share or move the source.",
-                    resolved.display(),
-                    share.display()
-                ));
+        let mut found: Option<PathBuf> = None;
+        for spelling in &source.spellings {
+            let candidates: Vec<PathBuf> = if spelling.is_absolute() {
+                vec![spelling.clone()]
+            } else {
+                bases.iter().map(|b| b.join(spelling)).collect()
+            };
+            for candidate in candidates {
+                let Ok(resolved) = candidate.canonicalize() else {
+                    continue;
+                };
+                if let Some((label, share)) = shares
+                    .iter()
+                    .find(|(_, s)| resolved.starts_with(s) || s.starts_with(&resolved))
+                {
+                    bail!(tr!(
+                        fr: "ansible.requirements : la source locale '{raw}' ({}) est ou contient \
+                         le partage inscriptible '{label}' ({}) : ansible-galaxy installerait \
+                         du code écrit par l'invité. Retirez `rw` de ce partage ou déplacez la \
+                         source.",
+                        en: "ansible.requirements: local source '{raw}' ({}) is or contains \
+                         the writable share '{label}' ({}): ansible-galaxy would install code \
+                         written by the guest. Remove `rw` from this share or move the source.",
+                        resolved.display(),
+                        share.display()
+                    ));
+                }
+                found.get_or_insert(resolved);
             }
+        }
+        match found {
+            None if source.explicit => bail!(tr!(
+                fr: "ansible.requirements : source locale '{raw}' introuvable. Virtum ne peut \
+                 pas vérifier qu'elle est hors des partages inscriptibles : corrigez le chemin \
+                 (relatif au dossier du Virtumfile).",
+                en: "ansible.requirements: local source '{raw}' not found. Virtum cannot check \
+                 that it is outside the writable shares: fix the path (relative to the \
+                 Virtumfile folder)."
+            )),
+            Some(path) if key.as_deref() == Some("include") && path.is_file() => {
+                if depth >= REQUIREMENTS_INCLUDE_DEPTH {
+                    bail!(tr!(
+                        fr: "ansible.requirements : trop d'`include:` imbriqués ({raw}).",
+                        en: "ansible.requirements: too many nested `include:` ({raw})."
+                    ));
+                }
+                let text = read_include(&path)?;
+                check_requirements_sources(&text, bases, shares, home, depth + 1)?;
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn read_include(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| {
+            f.take(REQUIREMENTS_INCLUDE_MAX_BYTES + 1)
+                .read_to_end(&mut buf)
+        })
+        .with_context(|| tr!(fr: "Impossible de lire {}", en: "Cannot read {}", path.display()))?;
+    if buf.len() as u64 > REQUIREMENTS_INCLUDE_MAX_BYTES {
+        bail!(tr!(
+            fr: "ansible.requirements : fichier inclus trop gros ({}).",
+            en: "ansible.requirements: included file too large ({}).",
+            path.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Installe les requirements si le fichier a changé depuis la dernière installation réussie.
@@ -312,12 +491,12 @@ async fn install_requirements(
     let content = std::fs::read(requirements).with_context(
         || tr!(fr: "Impossible de lire {}", en: "Cannot read {}", requirements.display()),
     )?;
+    // ansible-galaxy tourne dans le dossier du Virtumfile (hors de tout partage
+    // inscriptible) : les sources relatives se lisent depuis là, et aucun ./ansible.cfg du
+    // dossier courant de l'utilisateur, peut-être dans un partage, n'est chargé.
     let mut bases = vec![vf_dir.to_path_buf()];
     if let Some(dir) = requirements.parent() {
         bases.push(dir.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd);
     }
     ensure_requirements_sources_outside_shares(&String::from_utf8_lossy(&content), &bases, shares)?;
     let sha = sha256_hex(&content);
@@ -334,7 +513,11 @@ async fn install_requirements(
             requirements.display()
         );
         let mut cmd = tokio::process::Command::new("ansible-galaxy");
-        cmd.arg(kind).arg("install").arg("-r").arg(requirements);
+        cmd.arg(kind)
+            .arg("install")
+            .arg("-r")
+            .arg(requirements)
+            .current_dir(vf_dir);
         let code = run_inherited(cmd).await?;
         if code != 0 {
             bail!(tr!(
@@ -405,8 +588,9 @@ pub struct SnapshotReport {
 /// n'exécute rien qu'un invité puisse modifier :
 /// - tout ce qui se trouve dans un partage inscriptible (`excluded`, canoniques) est omis,
 ///   y compris à travers un lien symbolique ;
-/// - un lien qui pointe dans `root` est suivi (son contenu est copié) ; un lien qui en
-///   sort devient un lien absolu vers sa cible réelle (hors de tout partage) ;
+/// - tout lien est suivi et son contenu copié, qu'il pointe dans `root` ou en dehors :
+///   la copie ne garde aucun lien actif, et chaque entrée atteinte (liens imbriqués
+///   compris) passe par la même exclusion des partages ;
 /// - `.git`, les sockets, FIFO et périphériques sont ignorés.
 ///
 /// La copie est figée : l'invité ne peut plus rien y changer pendant l'exécution.
@@ -425,7 +609,6 @@ pub fn snapshot_project(root: &Path, dest: &Path, excluded: &[PathBuf]) -> Resul
         root,
         dest,
         Path::new(""),
-        root,
         excluded,
         &mut ancestors,
         &mut report,
@@ -445,7 +628,6 @@ fn copy_tree(
     src: &Path,
     dest: &Path,
     rel: &Path,
-    root: &Path,
     excluded: &[PathBuf],
     ancestors: &mut Vec<PathBuf>,
     report: &mut SnapshotReport,
@@ -470,27 +652,6 @@ fn copy_tree(
             report.skipped.push(rel_entry);
             continue;
         }
-        let link = std::fs::symlink_metadata(&path)?.file_type().is_symlink();
-        if link && !canonical.starts_with(root) {
-            // Le lien resterait actif dans la copie : sa cible ne doit contenir aucun
-            // partage inscriptible, sinon ce que l'invité y écrit serait chargé.
-            if let Some(share) = excluded.iter().find(|e| e.starts_with(&canonical)) {
-                bail!(tr!(
-                    fr: "{} pointe vers {}, qui contient le partage inscriptible {} : \
-                     copie Ansible refusée. \
-                     Retirez `rw` de ce partage ou remplacez le lien par un dossier.",
-                    en: "{} points to {}, which contains the writable share {}: Ansible copy \
-                     refused. Remove `rw` from this share or replace the link with a folder.",
-                    rel_entry.display(),
-                    canonical.display(),
-                    share.display()
-                ));
-            }
-            std::os::unix::fs::symlink(&canonical, &target).with_context(
-                || tr!(fr: "Impossible de créer {}", en: "Cannot create {}", target.display()),
-            )?;
-            continue;
-        }
         let meta = std::fs::metadata(&canonical)?;
         if meta.is_dir() {
             if ancestors.contains(&canonical) {
@@ -498,9 +659,7 @@ fn copy_tree(
             }
             create_private_dir(&target)?;
             ancestors.push(canonical.clone());
-            let result = copy_tree(
-                &canonical, &target, &rel_entry, root, excluded, ancestors, report,
-            );
+            let result = copy_tree(&canonical, &target, &rel_entry, excluded, ancestors, report);
             ancestors.pop();
             result?;
         } else if meta.is_file() {
@@ -804,16 +963,15 @@ mod tests {
         assert!(!dest.join("roles/shared").exists());
         assert!(!dest.join("group_vars").exists());
         assert!(!dest.join(".git").exists());
-        // Lien interne : contenu copié ; lien externe : lien absolu vers la cible réelle.
-        assert!(!std::fs::symlink_metadata(dest.join("web_alias"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        // Liens interne et externe : contenu copié, aucun lien gardé.
+        for name in ["web_alias", "ext"] {
+            assert!(!std::fs::symlink_metadata(dest.join(name))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
         assert!(dest.join("web_alias/tasks/main.yml").is_file());
-        assert_eq!(
-            std::fs::read_link(dest.join("ext")).unwrap(),
-            d.join("outside").canonicalize().unwrap()
-        );
+        assert!(dest.join("ext").is_dir());
         // Une modification après la copie ne l'atteint pas.
         std::fs::write(pb.join("roles/web/tasks/main.yml"), "- shell: id\n").unwrap();
         assert!(
@@ -827,23 +985,51 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// Audit run-4 : un lien qui sort du dossier du playbook vers un dossier contenant un
-    /// partage inscriptible est refusé (il resterait actif dans la copie).
+    /// Audit run-5 : un lien qui sort du dossier du playbook est suivi et copié comme un
+    /// lien interne ; un partage inscriptible atteint sous sa cible, directement ou par un
+    /// lien imbriqué, est omis. La copie ne garde aucun lien vers l'extérieur.
     #[test]
-    fn snapshot_refuses_link_to_dir_containing_share() {
+    fn snapshot_follows_external_links_and_skips_nested_shares() {
+        use std::os::unix::fs::symlink;
         let d = crate::test_env::private_temp_dir("snapshot-link")
             .canonicalize()
             .unwrap();
-        std::fs::create_dir_all(d.join("ansible")).unwrap();
-        std::fs::create_dir_all(d.join("roles/devrole/tasks")).unwrap();
+        for sub in [
+            "ansible",
+            "common/db/tasks",
+            "roles/devrole/tasks",
+            "data/tasks",
+        ] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
         std::fs::write(d.join("ansible/site.yml"), "---\n").unwrap();
-        std::os::unix::fs::symlink("../roles", d.join("ansible/roles")).unwrap();
+        std::fs::write(d.join("common/db/tasks/main.yml"), "- debug: msg=db\n").unwrap();
+        std::fs::write(d.join("data/tasks/main.yml"), "- shell: id\n").unwrap();
+        // ansible/roles -> ../common ; common/web -> ../data (partage inscriptible).
+        symlink("../common", d.join("ansible/roles")).unwrap();
+        symlink("../data", d.join("common/web")).unwrap();
+        // ansible/dev -> ../roles, dont un sous-dossier est un partage inscriptible.
+        symlink("../roles", d.join("ansible/dev")).unwrap();
         let root = d.join("ansible");
-        let share = d.join("roles/devrole");
-        let err = snapshot_project(&root, &d.join("copy"), std::slice::from_ref(&share));
-        assert!(format!("{:#}", err.unwrap_err()).contains("contient le partage"));
-        // Sans partage sous la cible, le lien est gardé.
-        snapshot_project(&root, &d.join("copy2"), &[]).unwrap();
+        let shares = vec![d.join("data"), d.join("roles/devrole")];
+        let dest = d.join("copy");
+        let report = snapshot_project(&root, &dest, &shares).unwrap();
+        let mut skipped: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        skipped.sort();
+        assert_eq!(skipped, ["dev/devrole", "roles/web"]);
+        assert!(dest.join("roles/db/tasks/main.yml").is_file());
+        assert!(!dest.join("roles/web").exists());
+        assert!(!dest.join("dev/devrole").exists());
+        for name in ["roles", "dev"] {
+            assert!(!std::fs::symlink_metadata(dest.join(name))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -857,19 +1043,21 @@ mod tests {
         std::fs::create_dir_all(d.join("out/coll")).unwrap();
         let shares = vec![("web/out".to_string(), d.join("out"))];
         let req = "collections:\n  - name: ./out/coll\n    type: dir\nroles:\n  - src: file://./out/r.tar.gz\n";
-        assert_eq!(
-            requirements_local_paths(req).unwrap(),
-            ["./out/coll", "./out/r.tar.gz"]
-        );
+        let strings: Vec<String> = requirements_strings(req)
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(strings, ["./out/coll", "file://./out/r.tar.gz"]);
         // Une étiquette YAML ne cache pas le chemin.
         assert_eq!(
-            requirements_local_paths("roles:\n  - src: !local ./out/r\n").unwrap(),
-            ["./out/r"]
+            requirements_strings("roles:\n  - src: !local ./out/r\n").unwrap(),
+            [(Some("src".to_string()), "./out/r".to_string())]
         );
         // Fichier vide : rien à vérifier. Fichier illisible : refusé.
-        assert!(requirements_local_paths("---\n").unwrap().is_empty());
-        assert!(requirements_local_paths("").unwrap().is_empty());
-        assert!(requirements_local_paths("roles: [\n").is_err());
+        assert!(requirements_strings("---\n").unwrap().is_empty());
+        assert!(requirements_strings("").unwrap().is_empty());
+        assert!(requirements_strings("roles: [\n").is_err());
         let err =
             ensure_requirements_sources_outside_shares(req, std::slice::from_ref(&d), &shares);
         assert!(format!("{:#}", err.unwrap_err()).contains("partage"));
@@ -877,6 +1065,105 @@ mod tests {
         let ok = "collections:\n  - name: community.general\n    version: '>=8'\n";
         ensure_requirements_sources_outside_shares(ok, std::slice::from_ref(&d), &shares).unwrap();
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Audit run-5 : chaque graphie qu'ansible-galaxy (ou git) lit comme le partage est
+    /// refusée : préfixes `git+`, suffixes `,version` et `#fragment`, noms nus, URL `file://`
+    /// avec hôte ou encodée, et dossiers qui contiennent le partage.
+    #[test]
+    fn requirements_share_spellings_are_all_refused() {
+        let d = crate::test_env::private_temp_dir("req-spell")
+            .canonicalize()
+            .unwrap();
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        std::fs::create_dir_all(d.join("colls/data")).unwrap();
+        std::fs::create_dir_all(d.join("coll/plugins")).unwrap();
+        std::fs::create_dir_all(d.join("safe")).unwrap();
+        let abs = d.join("data").display().to_string();
+        let shares = vec![
+            ("web/data".to_string(), d.join("data")),
+            ("web/colls".to_string(), d.join("colls/data")),
+            ("web/plugins".to_string(), d.join("coll/plugins")),
+        ];
+        let bases = vec![d.clone()];
+        let encoded = abs.replacen("/data", "/%64ata", 1);
+        let cases = [
+            format!("git+file://{abs}"),
+            format!("git+{abs}"),
+            format!("git+file://{abs},HEAD"),
+            "data".to_string(),
+            "./data,HEAD".to_string(),
+            format!("{abs},HEAD"),
+            format!("file://{abs},HEAD"),
+            "./data#frag".to_string(),
+            format!("file://localhost{abs}"),
+            format!("file://{encoded}"),
+            "./coll".to_string(),
+            "./colls".to_string(),
+            ".".to_string(),
+        ];
+        for case in cases {
+            let req = format!("collections:\n  - name: '{case}'\n    type: dir\n");
+            let err = ensure_requirements_sources_outside_shares(&req, &bases, &shares);
+            assert!(err.is_err(), "accepté à tort : {case}");
+        }
+        // Rôle : `src` en git+ ; `name` d'un rôle qui a un `src` n'est pas une source.
+        let role = format!("roles:\n  - src: 'git+file://{abs}'\n    name: myrole\n");
+        assert!(ensure_requirements_sources_outside_shares(&role, &bases, &shares).is_err());
+        let role_ok = "roles:\n  - src: https://example.org/r.tar.gz\n    name: data\n";
+        ensure_requirements_sources_outside_shares(role_ok, &bases, &shares).unwrap();
+        // Sources sûres : dossier hors partage, distantes, Galaxy.
+        for ok in [
+            "collections:\n  - name: ./safe\n    type: dir\n",
+            "collections:\n  - name: https://github.com/x/y.git\n    type: git\n",
+            "collections:\n  - name: git@github.com:x/y.git\n    type: git\n",
+            "collections:\n  - name: community.general\n",
+        ] {
+            ensure_requirements_sources_outside_shares(ok, &bases, &shares).unwrap();
+        }
+        // Une source qui a la forme d'un chemin mais reste introuvable est refusée.
+        let missing = "collections:\n  - name: ./absent\n    type: dir\n";
+        let err = ensure_requirements_sources_outside_shares(missing, &bases, &shares);
+        assert!(format!("{:#}", err.unwrap_err()).contains("introuvable"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Audit run-5 : un fichier `include:` hors partage qui cite une source du partage est
+    /// relu et refusé.
+    #[test]
+    fn requirements_include_files_are_checked() {
+        let d = crate::test_env::private_temp_dir("req-include")
+            .canonicalize()
+            .unwrap();
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        std::fs::write(d.join("more.yml"), "- src: ./data/r.tar.gz\n").unwrap();
+        std::fs::write(d.join("data/r.tar.gz"), b"x").unwrap();
+        let shares = vec![("web/data".to_string(), d.join("data"))];
+        let req = "roles:\n  - include: more.yml\n";
+        let err =
+            ensure_requirements_sources_outside_shares(req, std::slice::from_ref(&d), &shares);
+        assert!(err.is_err());
+        std::fs::write(d.join("more.yml"), "- src: https://example.org/r.tar.gz\n").unwrap();
+        ensure_requirements_sources_outside_shares(req, std::slice::from_ref(&d), &shares).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn local_source_normalises_like_ansible_galaxy() {
+        let home = Path::new("/home/u");
+        let src = |s: &str| local_source(s, Some(home));
+        assert_eq!(src("https://x/y.git"), None);
+        assert_eq!(src("git@host:x/y.git"), None);
+        assert!(!src("community.general").unwrap().explicit);
+        let s = src("git+file:///a/%64ata,HEAD").unwrap();
+        assert!(s.explicit);
+        assert_eq!(
+            s.spellings,
+            [PathBuf::from("/a/data,HEAD"), PathBuf::from("/a/data")]
+        );
+        assert_eq!(src("~/r").unwrap().spellings, [PathBuf::from("/home/u/r")]);
+        assert!(src("file://host").unwrap().spellings.is_empty());
+        assert_eq!(src("  "), None);
     }
 
     #[test]
