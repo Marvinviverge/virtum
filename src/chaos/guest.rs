@@ -63,7 +63,7 @@ impl GuestAccess {
         })
     }
 
-    fn exec(&self, remote: &str, stdin: Option<&[u8]>) -> Result<ExecOutput> {
+    pub(crate) fn exec(&self, remote: &str, stdin: Option<&[u8]>) -> Result<ExecOutput> {
         ssh::ssh_exec(
             &self.key,
             &self.user,

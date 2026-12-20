@@ -198,6 +198,7 @@ Full example: [`examples/Virtumfile`](./examples/Virtumfile).
 | `snapshot create\|restore\|ls\|rm` | Snapshots of a VM or a whole lab |
 | `inventory`, `provision` | The lab's Ansible inventory and playbook |
 | `open`, `close` | Host firewall (ufw) for ports exposed to the local network |
+| `chaos` | Fault injection: latency, packet loss, partition, bandwidth, link cut, freeze, crash, slow disk |
 | `config` | User settings: output language |
 
 `virtum <command> --help` details every option.
@@ -248,6 +249,24 @@ virtum snapshot rm before-test
 ```
 
 Cold disk snapshots: VMs are stopped during the operation, then restarted.
+
+### Fault injection
+
+`virtum chaos` breaks a running lab on purpose, to see how your services cope, then puts everything back:
+
+```bash
+virtum chaos latency web --delay 200ms --to db   # 200 ms from web to db only
+virtum chaos partition db cache                  # db and cache can no longer talk
+virtum chaos freeze worker --duration 30s        # frozen for 30 s, then lifted
+virtum chaos status                              # active faults, checked in place
+virtum chaos heal                                # lift everything
+```
+
+Also `loss`, `bandwidth`, `disconnect`, `crash` and `slow-disk`. `virtum chaos run chaos.yml` applies a whole scenario at once ([example](examples/chaos.yml)); `status --json` gives a stable format for scripts.
+
+- Faults only touch running VMs and never their definition: stopping, snapshotting or destroying a VM lifts them.
+- Latency, loss and partition are applied inside the guest with `tc`, over Virtum's SSH (the guest needs `sudo` and `iproute2`, as in catalog images). Virtum's own SSH traffic is never slowed down, so `status` and `heal` keep working.
+- These faults are for testing, not isolation: root in the guest can remove them.
 
 ### Other Virtumfile options
 
