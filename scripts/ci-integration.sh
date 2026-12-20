@@ -192,11 +192,19 @@ if vm_ssh "$ca_id" "$ca_ip" "ping -c 2 -W 1 -q $cb_ip" > /dev/null; then fail "p
 
 "$VIRTUM" chaos freeze cb
 virsh -c qemu:///system domstate "$cb_id" | grep -q paused || fail "cb n'est pas gelée"
+# Débit de ca : libvirt pose un filtre de sortie (qdisc ingress) sur son vnet.
+ca_vnet="$(virsh -c qemu:///system domiflist "$ca_id" | awk '$1 ~ /^vnet/ { print $1; exit }')"
+"$VIRTUM" chaos bandwidth ca --rate 2mbit
+/usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress || fail "bandwidth : pas de filtre de sortie sur $ca_vnet"
 "$VIRTUM" chaos status -f "$lab/Virtumfile"
 
 "$VIRTUM" chaos heal -f "$lab/Virtumfile"
 no_fault "pannes encore actives après heal"
 virsh -c qemu:///system domstate "$cb_id" | grep -q running || fail "cb toujours gelée après heal"
+if /usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress; then
+  /usr/sbin/tc filter show dev "$ca_vnet" parent ffff:
+  fail "filtre de sortie resté sur $ca_vnet après heal : ca encore bridée en émission"
+fi
 rtt="$(rtt_ms)"; echo "rtt ca → cb après heal : $rtt ms"
 (( rtt < 50 )) || fail "latence encore présente après heal ($rtt ms)"
 
