@@ -230,13 +230,22 @@ pub fn ensure_lab_network(lab_name: &str, subnet: LabSubnet, can_recreate: bool)
         ))?;
     }
 
-    run_virsh(&["net-start", &net_name]).with_context(|| {
-        tr!(
+    run_virsh(&["net-start", &net_name]).map_err(|e| {
+        // Sous WSL2, un pont resté d'une session précédente : relancer `net-start` n'y
+        // change rien, seul `wsl --shutdown` l'efface.
+        let wsl = super::wsl::stale_bridge_hint(&format!("{e:#}"));
+        if !wsl.is_empty() {
+            return e.context(tr!(
+                fr: "virsh net-start a échoué pour '{net_name}'.{wsl}",
+                en: "virsh net-start failed for '{net_name}'.{wsl}"
+            ));
+        }
+        e.context(tr!(
             fr: "virsh net-start a échoué pour '{net_name}'. \
                  Essayez: sudo virsh net-start {net_name}",
             en: "virsh net-start failed for '{net_name}'. \
                  Try: sudo virsh net-start {net_name}"
-        )
+        ))
     })?;
 
     if !net_is_active(&net_name)? {

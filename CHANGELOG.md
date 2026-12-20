@@ -21,6 +21,10 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
 - **Hôte non x86_64** (ARM, par exemple) : le catalogue d'images ne propose que des images `amd64`. Un `os:` du catalogue y produit désormais un message clair, au lieu de télécharger une image d'une autre architecture. Rien ne change sur x86_64.
 
+### Plateformes
+
+- **Windows 11 (WSL2)** : Virtum tourne tel quel dans une distribution Ubuntu de WSL2, y compris sur Windows Famille (validé sur Windows 11 Famille 26H2, WSL 2.6.1, Ubuntu 24.04 ; voir le README). `virtum doctor` détecte WSL2 et vérifie les deux réglages de `.wslconfig` sans lesquels WSL s'arrête, avec les VM, quelques secondes après la fermeture du dernier terminal. Quand un réseau ne démarre pas à cause d'un pont resté d'une session précédente de WSL, `virtum doctor` et `virtum up` conseillent `wsl --shutdown` au lieu de `sudo virsh net-start`. Sous WSL2, `doctor` ne recommande plus le réseau bridge, qui n'atteint pas le réseau local.
+
 ## [1.4.2] - 2026-11-28
 
 ### Corrections
