@@ -13,6 +13,10 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 - **Couche hyperviseur** : toutes les commandes passent désormais par un contrat interne (`src/hypervisor/`) au lieu d'appeler libvirt, `virsh`, `qemu-img`, `virtiofsd`, `socat` ou `cloud-localds` directement. Le moteur libvirt reprend le code existant, sans changement de comportement : mêmes commandes, sorties, messages et fichiers, et les VM et labs déjà créés se pilotent sans migration. Tout le code propre à libvirt est regroupé dans `src/hypervisor/libvirt/` ; les modules `libvirt`, `libvirt_access` et `ownership` ne sont plus exposés par la bibliothèque. Cette réorganisation prépare d'autres moteurs, en particulier macOS. Un test vérifie qu'aucun fichier hors du moteur ne lance les outils de libvirt.
 - La CI compile aussi Virtum sur macOS (sans tests ni VM : seul Linux est pris en charge).
 
+### Corrections
+
+- **VM coupée brutalement juste après sa création** (coupure de courant, `virsh destroy`, arrêt de WSL) : elle redémarrait sans réseau, à chaque fois (« Aucune adresse IP trouvée … après 60 secondes »), même après `virtum stop` et `virtum start`. cloud-init écrit la configuration réseau au premier démarrage, et ces écritures étaient encore en mémoire dans la VM quand Virtum l'annonçait prête. Virtum lance désormais `sync` dans la VM avant de l'annoncer prête. Reproduit sur Linux natif (2 fois sur 2) et sous WSL2 (3 sur 3) ; plus aucun échec avec le correctif. Un test d'intégration coupe une VM aussitôt créée et vérifie qu'elle redémarre.
+
 ### Changements
 
 - **Hôte non x86_64** (ARM, par exemple) : le catalogue d'images ne propose que des images `amd64`. Un `os:` du catalogue y produit désormais un message clair, au lieu de télécharger une image d'une autre architecture. Rien ne change sur x86_64.

@@ -504,6 +504,8 @@ pub async fn launch_vm_inner(
         )?;
     }
 
+    flush_guest_writes(&keys.private_key, &config.user, &ip, ssh_port, &ssh_opts);
+
     let instance = Instance {
         id: vm_id.to_string(),
         name: config.name.clone(),
@@ -965,6 +967,31 @@ fn format_ssh_ports(ports: &[u16]) -> String {
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(", "),
+    }
+}
+
+/// Écrit sur le disque de la VM ce que son premier démarrage vient de produire.
+///
+/// cloud-init écrit au premier démarrage la configuration de la VM, réseau compris ; ces
+/// écritures restent quelques secondes en mémoire dans l'invité. Une coupure brutale juste
+/// après la création (coupure de courant, `virsh destroy`, arrêt de WSL) les perdait : la VM
+/// redémarrait ensuite sans réseau, à chaque fois (« Aucune adresse IP trouvée »). `sync`
+/// les écrit avant que la VM soit annoncée prête. Un échec n'arrête pas la création.
+fn flush_guest_writes(
+    private_key: &Path,
+    user: &str,
+    ip: &str,
+    ssh_port: u16,
+    ssh_opts: &SshSessionOpts,
+) {
+    if let Err(err) = crate::ssh::ssh_run_command(private_key, user, ip, ssh_port, "sync", ssh_opts)
+    {
+        crate::verr!(
+            fr: "Avertissement : `sync` impossible dans la VM ({err:#}). Une coupure brutale \
+                 dans les secondes qui viennent pourrait lui faire perdre sa configuration.",
+            en: "Warning: `sync` failed in the VM ({err:#}). An abrupt power-off in the next \
+                 few seconds could make it lose its configuration."
+        );
     }
 }
 
