@@ -211,6 +211,7 @@ Exemple complet : [`examples/Virtumfile`](./examples/Virtumfile).
 | `snapshot create\|restore\|ls\|rm` | Instantanés d'une VM ou d'un lab entier |
 | `inventory`, `provision` | Inventaire et playbook Ansible du lab |
 | `open`, `close` | Pare-feu de l'hôte (ufw) pour les ports exposés au réseau local |
+| `chaos` | Pannes provoquées : latence, perte de paquets, partition, débit, coupure réseau, gel, arrêt brutal, disque lent |
 | `config` | Réglages de l'utilisateur : langue de la sortie |
 
 `virtum <commande> --help` détaille chaque option.
@@ -261,6 +262,24 @@ virtum snapshot rm avant-test
 ```
 
 Instantanés à froid des disques : les VM sont arrêtées le temps de l'opération puis relancées.
+
+### Pannes provoquées
+
+`virtum chaos` casse volontairement un lab en marche, pour voir comment vos services réagissent, puis remet tout en ordre :
+
+```bash
+virtum chaos latency web --delay 200ms --to db   # 200 ms de web vers db seulement
+virtum chaos partition db cache                  # db et cache ne se joignent plus
+virtum chaos freeze worker --duration 30s        # gelée 30 s, puis levée
+virtum chaos status                              # pannes actives, vérifiées sur place
+virtum chaos heal                                # tout lever
+```
+
+Aussi `loss`, `bandwidth`, `disconnect`, `crash` et `slow-disk`. `virtum chaos run chaos.yml` applique un scénario d'un coup ([exemple](examples/chaos.yml)) ; `status --json` donne un format stable pour les scripts.
+
+- Les pannes ne visent que des VM en marche et ne touchent jamais leur définition : arrêter, prendre un instantané ou détruire une VM les lève.
+- Latence, perte et partition sont posées dans l'invité avec `tc`, par le SSH de Virtum (l'invité doit avoir `sudo` et `iproute2`, comme les images du catalogue). Le SSH de Virtum n'est jamais ralenti : `status` et `heal` restent possibles.
+- Ces pannes servent à tester, pas à isoler : root dans l'invité peut les retirer.
 
 ### Autres options du Virtumfile
 

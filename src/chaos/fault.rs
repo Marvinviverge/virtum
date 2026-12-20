@@ -161,6 +161,44 @@ pub fn parse_duration_ms(text: &str, option: &str) -> Result<u32> {
 }
 
 /// Pourcentage saisi (`10`, `2.5`, `10%`), au dixième près, en pour mille (1 à 1000).
+/// Durée de `--duration` : `30s`, `5min`, `1h`, de 1 s à 24 h.
+pub fn parse_hold(text: &str) -> Result<std::time::Duration> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let seconds = number.parse::<u64>().ok().and_then(|n| match unit {
+        "s" => Some(n),
+        "min" | "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3600),
+        _ => None,
+    });
+    match seconds {
+        Some(s) if (1..=86_400).contains(&s) => Ok(std::time::Duration::from_secs(s)),
+        Some(_) => bail!(tr!(
+            fr: "--duration : {text} hors de 1 s à 24 h.",
+            en: "--duration: {text} is outside 1 s to 24 h.",
+        )),
+        None => bail!(tr!(
+            fr: "--duration : '{text}' illisible. Exemples : 30s, 5min, 1h",
+            en: "--duration: cannot read '{text}'. Examples: 30s, 5min, 1h",
+        )),
+    }
+}
+
+/// Durée lisible : `30 s`, `5 min`, `1 h`, `90 s`.
+pub fn format_hold(duration: std::time::Duration) -> String {
+    let s = duration.as_secs();
+    if s >= 3600 && s.is_multiple_of(3600) {
+        format!("{} h", s / 3600)
+    } else if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
 pub fn parse_percent(text: &str) -> Result<u32> {
     let clean = text.trim().trim_end_matches('%').trim().replace(',', ".");
     let per_mille = clean
@@ -372,6 +410,21 @@ mod tests {
         assert_eq!(disk.detail(&|id| id.to_string()), "50 IOPS, 1 Mio/s");
         assert_eq!(disk.kind(), "slow-disk");
         assert_eq!(Fault::Freeze.detail(&|id| id.to_string()), "");
+    }
+
+    #[test]
+    fn hold_durations() {
+        use std::time::Duration;
+        assert_eq!(parse_hold("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_hold("5min").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_hold("1h").unwrap(), Duration::from_secs(3600));
+        for bad in ["0s", "25h", "30", "1d", "s", "-5s", "1.5h"] {
+            assert!(parse_hold(bad).is_err(), "{bad}");
+        }
+        assert_eq!(format_hold(Duration::from_secs(30)), "30 s");
+        assert_eq!(format_hold(Duration::from_secs(300)), "5 min");
+        assert_eq!(format_hold(Duration::from_secs(90)), "90 s");
+        assert_eq!(format_hold(Duration::from_secs(7200)), "2 h");
     }
 
     #[test]

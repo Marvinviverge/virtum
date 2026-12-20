@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -167,7 +167,7 @@ pub enum Commands {
     },
 }
 
-/// Pannes côté hôte, `status` et `heal` (`virtum chaos`).
+/// Pannes provoquées (`virtum chaos`).
 #[derive(Subcommand)]
 pub enum ChaosAction {
     /// Limit the network bandwidth of a VM (in and out)
@@ -177,16 +177,22 @@ pub enum ChaosAction {
         /// Maximum rate: kbit, mbit, gbit (e.g. `2mbit`)
         #[arg(long)]
         rate: String,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Cut the network link of every card of a VM
     Disconnect {
         /// VM id or name
         vm: String,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Freeze a VM (CPUs stopped, memory kept)
     Freeze {
         /// VM id or name
         vm: String,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Power a VM off abruptly, like a power cut (lifted by restarting it)
     Crash {
@@ -195,6 +201,8 @@ pub enum ChaosAction {
         /// Do not ask for confirmation (scripts)
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Slow down the root disk of a VM
     SlowDisk {
@@ -206,6 +214,8 @@ pub enum ChaosAction {
         /// Maximum bytes per second: k, m, g (e.g. `1m`)
         #[arg(long)]
         bps: Option<String>,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Add latency to the outgoing traffic of a VM (in the guest, with tc)
     Latency {
@@ -220,6 +230,8 @@ pub enum ChaosAction {
         /// Only towards these machines of the same lab (default: all traffic)
         #[arg(long, value_name = "VM", num_args = 1..)]
         to: Vec<String>,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Drop a share of the outgoing packets of a VM (in the guest, with tc)
     Loss {
@@ -231,12 +243,26 @@ pub enum ChaosAction {
         /// Only towards these machines of the same lab (default: all traffic)
         #[arg(long, value_name = "VM", num_args = 1..)]
         to: Vec<String>,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// Cut all traffic between machines of a lab, both ways (every pair of the VMs given)
     Partition {
         /// Machines of the same lab (at least two)
         #[arg(value_name = "VM", num_args = 2..)]
         vms: Vec<String>,
+        #[command(flatten)]
+        hold: HoldArgs,
+    },
+    /// Apply the faults of a scenario file (chaos.yml) to a lab, all at once
+    Run {
+        /// Scenario file (e.g. `chaos.yml`)
+        scenario: PathBuf,
+        /// Path to Virtumfile
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        hold: HoldArgs,
     },
     /// List active faults, checking that each is really in place
     Status {
@@ -246,6 +272,9 @@ pub enum ChaosAction {
         /// Path to Virtumfile
         #[arg(short, long)]
         file: Option<PathBuf>,
+        /// Print the list as JSON (stable format, `version` field)
+        #[arg(long)]
+        json: bool,
     },
     /// Lift faults (all of them by default)
     Heal {
@@ -256,6 +285,14 @@ pub enum ChaosAction {
         #[arg(short, long)]
         file: Option<PathBuf>,
     },
+}
+
+/// `--duration` des commandes de panne.
+#[derive(Args, Debug, Clone, Default)]
+pub struct HoldArgs {
+    /// Stay in the foreground and lift the fault after this time (`30s`, `5min`, `1h`); Ctrl-C lifts it now
+    #[arg(long, value_name = "DURATION")]
+    pub duration: Option<String>,
 }
 
 /// Réglages de l'utilisateur (`~/.config/virtum/config.yml`).

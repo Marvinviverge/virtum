@@ -619,6 +619,15 @@ fn ssh_run_remote_command(
     ))
 }
 
+/// Ligne de commande pour le shell distant : chaque argument entre apostrophes, passé
+/// tel quel (`'it'\''s'` pour `it's`).
+pub fn quote_argv(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Sortie d'une commande exécutée dans une VM ([`ssh_exec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {

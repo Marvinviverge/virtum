@@ -67,6 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("chaos latency", "Ajoute un délai au trafic sortant d'une VM (dans l'invité, avec tc)"),
     ("chaos loss", "Perd une part des paquets sortants d'une VM (dans l'invité, avec tc)"),
     ("chaos partition", "Coupe tout échange entre des machines d'un lab, dans les deux sens (chaque paire des VM citées)"),
+    ("chaos run", "Applique d'un coup les pannes d'un scénario (chaos.yml) à un lab"),
     ("chaos status", "Liste les pannes actives, en vérifiant que chacune est bien en place"),
     ("chaos heal", "Lève des pannes (toutes par défaut)"),
 ];
@@ -79,6 +80,7 @@ const VM_REF_SHORT: &str = "Id ou nom de la VM";
 const VM_REF_LAB: &str = "Id ou nom de la VM (par défaut : tout le lab)";
 const NO_RESTART: &str = "Laisse les VM arrêtées ensuite";
 const KEY: &str = "Nom du réglage";
+const CHAOS_DURATION: &str = "Reste au premier plan et lève la panne au bout de ce temps (`30s`, `5min`, `1h`) ; Ctrl-C la lève tout de suite";
 const CHAOS_TO: &str = "Seulement vers ces machines du même lab (par défaut : tout le trafic)";
 const CHAOS_TARGETS: &str =
     "Id ou nom de la VM, ou une panne (`web/2`) (par défaut : le lab du Virtumfile, sinon toutes les VM)";
@@ -164,6 +166,18 @@ const ARGS: &[(&str, &str, &str)] = &[
     ("chaos loss", "percent", "Part des paquets perdus, de 0,1 à 100 (ex. `10`)"),
     ("chaos loss", "to", CHAOS_TO),
     ("chaos partition", "vms", "Machines du même lab (au moins deux)"),
+    ("chaos bandwidth", "duration", CHAOS_DURATION),
+    ("chaos disconnect", "duration", CHAOS_DURATION),
+    ("chaos freeze", "duration", CHAOS_DURATION),
+    ("chaos crash", "duration", CHAOS_DURATION),
+    ("chaos slow-disk", "duration", CHAOS_DURATION),
+    ("chaos latency", "duration", CHAOS_DURATION),
+    ("chaos loss", "duration", CHAOS_DURATION),
+    ("chaos partition", "duration", CHAOS_DURATION),
+    ("chaos run", "duration", CHAOS_DURATION),
+    ("chaos run", "scenario", "Fichier de scénario (ex. `chaos.yml`)"),
+    ("chaos run", "file", FILE),
+    ("chaos status", "json", "Affiche la liste en JSON (format stable, champ `version`)"),
     ("chaos status", "targets", CHAOS_TARGETS),
     ("chaos status", "file", FILE),
     ("chaos heal", "targets", CHAOS_TARGETS),
