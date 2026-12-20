@@ -1,10 +1,10 @@
 //! Pannes provoquées (`virtum chaos`) : appliquer une panne à une VM en marche, lister les
 //! pannes actives en vérifiant qu'elles sont en place, les lever.
 //!
-//! Pannes côté hôte (cette version) : débit limité, coupure réseau, gel, arrêt brutal,
-//! disque lent, toutes par la couche hyperviseur et sur la VM en marche seulement. Un
-//! arrêt de la VM les efface : `stop`, `snapshot`, `down` et `destroy` les retirent de
-//! l'état et le disent.
+//! Pannes côté hôte : débit limité, coupure réseau, gel, arrêt brutal, disque lent, par la
+//! couche hyperviseur. Pannes dans l'invité : latence, perte, partition, par `tc` via le
+//! SSH de Virtum (`guest.rs`). Toutes visent la VM en marche seulement ; un arrêt les
+//! efface : `stop`, `snapshot`, `down` et `destroy` les retirent de l'état et le disent.
 //!
 //! L'API ne fait aucun affichage : la commande (`command.rs`) s'en charge.
 
@@ -12,7 +12,10 @@ pub mod fault;
 pub(crate) mod state;
 
 mod command;
+mod guest;
 
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -23,7 +26,7 @@ pub use state::StoredFault;
 
 use crate::config::{self, VirtumPaths};
 use crate::hypervisor::{self, ChaosReadings, DiskLimit, Rate, VmState};
-use crate::metadata::{self, Instance, InstanceStatus};
+use crate::metadata::{self, Instance, InstanceStatus, Metadata};
 use crate::tr;
 use crate::vm;
 
@@ -139,8 +142,22 @@ fn engine_supports(fault: &Fault) -> bool {
         Fault::Disconnect => caps.link,
         Fault::Freeze => caps.pause,
         Fault::SlowDisk { .. } => caps.disk_limit,
-        Fault::Crash => true,
+        // Arrêt par le moteur ; pannes invité par SSH, quel que soit le moteur.
+        Fault::Crash | Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => true,
     }
+}
+
+/// VM en marche et non gelée : une panne invité passe par SSH.
+fn ensure_running(target: &Target) -> Result<()> {
+    if live_state(target)? == VmState::Paused {
+        bail!(tr!(
+            fr: "'{}' est gelée : impossible d'y appliquer une panne réseau. Levez le gel : virtum chaos heal {}",
+            en: "'{}' is frozen: cannot apply a network fault to it. Lift the freeze: virtum chaos heal {}",
+            target.label,
+            target.label
+        ));
+    }
+    Ok(())
 }
 
 /// État de la VM, après vérification qu'elle est à cet état Virtum et en marche.
@@ -182,7 +199,9 @@ fn set_host(vm_id: &str, fault: &Fault) -> Result<()> {
                 bytes_per_sec: *bytes_per_sec,
             }),
         ),
-        Fault::Crash => Ok(()),
+        Fault::Crash | Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => {
+            Ok(())
+        }
     }
 }
 
@@ -194,13 +213,107 @@ fn clear_host(vm_id: &str, fault: &Fault) -> Result<()> {
         Fault::Disconnect => hv.set_link(vm_id, true),
         Fault::Freeze => hv.resume(vm_id),
         Fault::SlowDisk { .. } => hv.set_disk_limit(vm_id, None),
-        Fault::Crash => Ok(()),
+        Fault::Crash | Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => {
+            Ok(())
+        }
     }
+}
+
+/// Adresse IPv4 d'une VM de l'état, par son id.
+fn vm_ip(metadata: &Metadata, vm_id: &str) -> Result<Ipv4Addr> {
+    let instance = metadata::find_instance(metadata, vm_id).with_context(|| {
+        tr!(
+            fr: "VM {vm_id} introuvable dans l'état de Virtum.",
+            en: "VM {vm_id} not found in Virtum's state.",
+        )
+    })?;
+    let label = instance.name.as_deref().unwrap_or(vm_id);
+    instance
+        .ip
+        .as_deref()
+        .and_then(|ip| ip.parse().ok())
+        .with_context(|| {
+            tr!(
+                fr: "'{label}' n'a pas d'adresse IPv4 enregistrée. Démarrez-la : virtum start {label}",
+                en: "'{label}' has no IPv4 address recorded. Start it: virtum start {label}",
+            )
+        })
+}
+
+/// Reconstruit l'arbre `tc` de la VM d'après `faults` (ses pannes invité).
+fn sync_guest(
+    paths: &VirtumPaths,
+    metadata: &Metadata,
+    target: &Target,
+    faults: &[&Fault],
+) -> Result<()> {
+    let instance = metadata::find_instance(metadata, &target.vm_id).with_context(|| {
+        tr!(
+            fr: "VM {} introuvable dans l'état de Virtum.",
+            en: "VM {} not found in Virtum's state.",
+            target.vm_id
+        )
+    })?;
+    let access = guest::GuestAccess::new(&paths.keys, &target.instance_dir, instance)?;
+    let mac = lab_mac(target)?;
+    let guest: Vec<&Fault> = faults.iter().copied().filter(|f| f.is_guest()).collect();
+    let plan = guest::plan(&guest, &|id| vm_ip(metadata, id))?;
+    guest::sync(&access, &mac, &plan)
+}
+
+/// MAC de la carte du lab (première carte de la VM).
+fn lab_mac(target: &Target) -> Result<String> {
+    hypervisor::current()
+        .nic_mac(&target.instance_dir, &target.vm_id)
+        .with_context(|| {
+            tr!(
+                fr: "Carte réseau de '{}' introuvable.",
+                en: "Cannot find the network card of '{}'.",
+                target.label
+            )
+        })
+}
+
+/// Machines visées par `--to` ou une partition : autres VM du même lab.
+fn check_peers(metadata: &Metadata, target: &Target, peers: &[String]) -> Result<()> {
+    for peer in peers {
+        let instance = metadata::find_instance(metadata, peer).with_context(|| {
+            tr!(
+                fr: "VM {peer} introuvable dans l'état de Virtum.",
+                en: "VM {peer} not found in Virtum's state.",
+            )
+        })?;
+        let label = instance.name.as_deref().unwrap_or(peer);
+        if peer == &target.vm_id {
+            bail!(tr!(
+                fr: "'{label}' ne peut pas se viser elle-même.",
+                en: "'{label}' cannot target itself.",
+            ));
+        }
+        if target.lab.is_none() || instance.lab_name != target.lab {
+            bail!(tr!(
+                fr: "'{}' et '{label}' doivent appartenir au même lab.",
+                en: "'{}' and '{label}' must belong to the same lab.",
+                target.label
+            ));
+        }
+        vm_ip(metadata, peer)?;
+    }
+    Ok(())
 }
 
 /// Applique une panne. L'état est écrit avant d'agir ; un échec est défait.
 pub async fn apply(target: &Target, fault: Fault) -> Result<Applied> {
     let paths = config::ensure_layout().await?;
+    if let Fault::Partition { .. } = fault {
+        bail!(tr!(
+            fr: "Une partition se pose sur plusieurs machines à la fois : virtum chaos partition <VM> <VM>…",
+            en: "A partition spans several machines at once: virtum chaos partition <VM> <VM>…",
+        ));
+    }
+    if fault.is_guest() {
+        return apply_guest(&paths, target, fault).await;
+    }
     if !engine_supports(&fault) {
         bail!(tr!(
             fr: "{} n'est pas disponible avec le moteur de VM de cet hôte.",
@@ -263,6 +376,143 @@ pub async fn apply(target: &Target, fault: Fault) -> Result<Applied> {
         replaced: replaced.map(|old| target.fault_id(old)),
         already: false,
     })
+}
+
+/// Latence ou perte : état écrit, arbre reconstruit, échec défait.
+async fn apply_guest(paths: &VirtumPaths, target: &Target, fault: Fault) -> Result<Applied> {
+    ensure_running(target)?;
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
+    if let Fault::Latency { to, .. } | Fault::Loss { to, .. } = &fault {
+        check_peers(&metadata, target, to)?;
+    }
+    let current = state::load(&target.instance_dir).unwrap_or_default();
+    let replaced = current.same_kind(&fault).map(|f| f.id);
+    let previous: Vec<Fault> = current.faults.iter().map(|f| f.fault.clone()).collect();
+    let mut wanted: Vec<&Fault> = current
+        .faults
+        .iter()
+        .filter(|f| Some(f.id) != replaced)
+        .map(|f| &f.fault)
+        .collect();
+    wanted.push(&fault);
+    // Contradiction (--to différents) refusée avant d'écrire quoi que ce soit.
+    guest::plan(
+        &wanted
+            .iter()
+            .copied()
+            .filter(|f| f.is_guest())
+            .collect::<Vec<_>>(),
+        &|id| vm_ip(&metadata, id),
+    )?;
+
+    let id = state::update(&paths.metadata, &target.instance_dir, |s| {
+        s.add_pending(fault.clone())
+    })?;
+    if let Err(err) = sync_guest(paths, &metadata, target, &wanted) {
+        state::update(&paths.metadata, &target.instance_dir, |s| s.remove(id))?;
+        let _ = sync_guest(
+            paths,
+            &metadata,
+            target,
+            &previous.iter().collect::<Vec<_>>(),
+        );
+        return Err(err);
+    }
+    state::update(&paths.metadata, &target.instance_dir, |s| {
+        s.confirm(id);
+        if let Some(old) = replaced {
+            s.remove(old);
+        }
+    })?;
+    Ok(Applied {
+        id: target.fault_id(id),
+        fault,
+        replaced: replaced.map(|old| target.fault_id(old)),
+        already: false,
+    })
+}
+
+/// Coupe toutes les communications entre chaque paire de `targets` (même lab, en
+/// marche), dans les deux sens. Tout est vérifié avant ; un échec défait tout.
+pub async fn apply_partition(targets: &[Target]) -> Result<Vec<Applied>> {
+    let paths = config::ensure_layout().await?;
+    let mut ids: Vec<&str> = targets.iter().map(|t| t.vm_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() < 2 || ids.len() != targets.len() {
+        bail!(tr!(
+            fr: "Une partition demande au moins deux machines différentes.",
+            en: "A partition needs at least two different machines.",
+        ));
+    }
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
+    for target in targets {
+        ensure_running(target)?;
+        let peers = partition_peers(targets, target);
+        check_peers(&metadata, target, &peers)?;
+    }
+
+    // Nom du groupe, commun aux entrées de chaque machine.
+    let group = uuid::Uuid::new_v4().simple().to_string();
+    let mut applied: Vec<(Target, u32, Fault)> = Vec::new();
+    for target in targets {
+        let fault = Fault::Partition {
+            peers: partition_peers(targets, target),
+            group: group.clone(),
+        };
+        let id = state::update(&paths.metadata, &target.instance_dir, |s| {
+            s.add_pending(fault.clone())
+        })?;
+        applied.push((target.clone(), id, fault));
+    }
+
+    let mut done: Vec<&Target> = Vec::new();
+    let mut failure = None;
+    for (target, _, _) in &applied {
+        let faults = state::load(&target.instance_dir).unwrap_or_default().faults;
+        let refs: Vec<&Fault> = faults.iter().map(|f| &f.fault).collect();
+        match sync_guest(&paths, &metadata, target, &refs) {
+            Ok(()) => done.push(target),
+            Err(err) => {
+                failure = Some(err.context(tr!(
+                    fr: "Partition impossible sur '{}'",
+                    en: "Cannot partition '{}'",
+                    target.label
+                )));
+                break;
+            }
+        }
+    }
+    if let Some(err) = failure {
+        for (target, id, _) in &applied {
+            state::update(&paths.metadata, &target.instance_dir, |s| s.remove(*id))?;
+        }
+        for target in done {
+            let faults = state::load(&target.instance_dir).unwrap_or_default().faults;
+            let refs: Vec<&Fault> = faults.iter().map(|f| &f.fault).collect();
+            let _ = sync_guest(&paths, &metadata, target, &refs);
+        }
+        return Err(err);
+    }
+    let mut result = Vec::new();
+    for (target, id, fault) in applied {
+        state::update(&paths.metadata, &target.instance_dir, |s| s.confirm(id))?;
+        result.push(Applied {
+            id: target.fault_id(id),
+            fault,
+            replaced: None,
+            already: false,
+        });
+    }
+    Ok(result)
+}
+
+fn partition_peers(targets: &[Target], me: &Target) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|t| t.vm_id != me.vm_id)
+        .map(|t| t.vm_id.clone())
+        .collect()
 }
 
 /// Instances de l'état concernées par `scope`, avec un filtre éventuel sur une panne.
@@ -338,6 +588,9 @@ fn presence(
             None => return FaultPresence::Unknown,
         },
         Fault::Crash => unreachable!("crash is handled above"),
+        Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => {
+            return FaultPresence::Unknown
+        }
     };
     if present {
         FaultPresence::Present
@@ -381,8 +634,29 @@ pub async fn status(scope: &Scope) -> Result<StatusReport> {
         } else {
             None
         };
+        let has_guest = stored.iter().any(|f| f.fault.is_guest());
+        let iface = if has_guest && state == Some(VmState::Running) {
+            guest_iface(&paths, &target).await
+        } else {
+            None
+        };
+        let drops = stored
+            .iter()
+            .filter_map(|f| match &f.fault {
+                Fault::Partition { peers, .. } => Some(peers.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         for f in stored {
-            let presence = presence(&f.fault, state.as_ref(), readings.as_ref());
+            let presence = if !f.fault.is_guest() {
+                presence(&f.fault, state.as_ref(), readings.as_ref())
+            } else if !running {
+                FaultPresence::Missing
+            } else {
+                guest::presence(&f.fault, iface.as_ref(), drops)
+            };
             report.faults.push(ActiveFault {
                 target: target.clone(),
                 stored: f,
@@ -393,20 +667,90 @@ pub async fn status(scope: &Scope) -> Result<StatusReport> {
     Ok(report)
 }
 
-/// Ordre de levée : dégel d'abord (la VM doit tourner pour le reste), arrêt brutal en
-/// dernier (redémarrage).
+/// Arbre `tc` de la carte du lab, `None` si l'invité ne répond pas.
+async fn guest_iface(paths: &VirtumPaths, target: &Target) -> Option<guest::Iface> {
+    let metadata = metadata::load_metadata(&paths.metadata).await.ok()?;
+    let instance = metadata::find_instance(&metadata, &target.vm_id)?;
+    let access = guest::GuestAccess::new(&paths.keys, &target.instance_dir, instance).ok()?;
+    guest::read_iface(&access, &lab_mac(target).ok()?)
+}
+
+/// Ordre de levée : dégel et lien d'abord (la VM doit tourner et répondre par SSH pour
+/// les pannes invité), arrêt brutal en dernier (redémarrage).
 fn heal_order(fault: &Fault) -> u8 {
     match fault {
         Fault::Freeze => 0,
         Fault::Disconnect => 1,
         Fault::Bandwidth { .. } => 2,
         Fault::SlowDisk { .. } => 3,
-        Fault::Crash => 4,
+        Fault::Latency { .. } | Fault::Loss { .. } | Fault::Partition { .. } => 4,
+        Fault::Crash => 5,
     }
 }
 
-/// Remet à zéro les réglages de panne d'une VM dont l'état est illisible, puis l'efface.
-fn reset_instance(paths: &VirtumPaths, target: &Target) -> Result<()> {
+/// Ajoute aux pannes visées les entrées des autres machines de chaque partition visée :
+/// une partition se lève partout à la fois.
+fn with_partition_peers(
+    paths: &VirtumPaths,
+    metadata: &Metadata,
+    work: Vec<(Target, Option<u32>)>,
+) -> Result<Vec<(Target, Option<Vec<u32>>)>> {
+    let mut merged: BTreeMap<String, (Target, Option<Vec<u32>>)> = BTreeMap::new();
+    let mut order = Vec::new();
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (target, only) in work {
+        if let Some(id) = only {
+            if let Ok(s) = state::load(&target.instance_dir) {
+                for f in s.faults.iter().filter(|f| f.id == id) {
+                    if let Fault::Partition { peers, group } = &f.fault {
+                        groups.push((group.clone(), peers.clone()));
+                    }
+                }
+            }
+        }
+        let entry = merged.entry(target.vm_id.clone()).or_insert_with(|| {
+            order.push(target.vm_id.clone());
+            (target.clone(), Some(Vec::new()))
+        });
+        match (only, &mut entry.1) {
+            (None, ids) => *ids = None,
+            (Some(id), Some(ids)) => ids.push(id),
+            (Some(_), None) => {}
+        }
+    }
+    for (group, peers) in groups {
+        for peer in peers {
+            let Some(instance) = metadata::find_instance(metadata, &peer) else {
+                continue;
+            };
+            let target = Target::from_instance(paths, instance)?;
+            let Ok(s) = state::load(&target.instance_dir) else {
+                continue;
+            };
+            let ids: Vec<u32> = s
+                .faults
+                .iter()
+                .filter(|f| matches!(&f.fault, Fault::Partition { group: g, .. } if *g == group))
+                .map(|f| f.id)
+                .collect();
+            let entry = merged.entry(peer.clone()).or_insert_with(|| {
+                order.push(peer.clone());
+                (target, Some(Vec::new()))
+            });
+            if let Some(existing) = &mut entry.1 {
+                existing.extend(ids);
+            }
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|id| merged.remove(&id))
+        .collect())
+}
+
+/// Remet à zéro les réglages de panne d'une VM dont l'état est illisible (arbre `tc`
+/// compris), puis l'efface.
+fn reset_instance(paths: &VirtumPaths, metadata: &Metadata, target: &Target) -> Result<()> {
     if matches!(
         vm_state(&target.vm_id),
         Some(VmState::Running | VmState::Paused)
@@ -424,6 +768,8 @@ fn reset_instance(paths: &VirtumPaths, target: &Target) -> Result<()> {
                 clear_host(&target.vm_id, &fault)?;
             }
         }
+        // Au mieux : l'invité peut ne pas répondre (lien coupé hors de Virtum).
+        let _ = sync_guest(paths, metadata, target, &[]);
     }
     let _lock = metadata::lock_metadata(&paths.metadata)?;
     state::save(&target.instance_dir, &state::ChaosState::default())
@@ -433,11 +779,13 @@ fn reset_instance(paths: &VirtumPaths, target: &Target) -> Result<()> {
 pub async fn heal(scope: &Scope) -> Result<HealReport> {
     let paths = config::ensure_layout().await?;
     let mut report = HealReport::default();
-    for (target, only) in scope_targets(&paths, scope).await? {
-        let mut faults = match state::load(&target.instance_dir) {
+    let metadata = metadata::load_metadata(&paths.metadata).await?;
+    let work = with_partition_peers(&paths, &metadata, scope_targets(&paths, scope).await?)?;
+    for (target, only) in work {
+        let all = match state::load(&target.instance_dir) {
             Ok(s) => s.faults,
             Err(_) => {
-                match reset_instance(&paths, &target) {
+                match reset_instance(&paths, &metadata, &target) {
                     Ok(()) => report.reset.push(Reset {
                         label: target.label.clone(),
                     }),
@@ -448,12 +796,56 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
                 continue;
             }
         };
-        faults.retain(|f| only.is_none_or(|id| f.id == id));
+        let mut faults: Vec<StoredFault> = all
+            .iter()
+            .filter(|f| only.as_ref().is_none_or(|ids| ids.contains(&f.id)))
+            .cloned()
+            .collect();
         faults.sort_by_key(|f| heal_order(&f.fault));
-        for f in faults {
+        let mut guest_done = false;
+        for f in &faults {
             let id = target.fault_id(f.id);
             let state = vm_state(&target.vm_id);
             let running = matches!(state, Some(VmState::Running | VmState::Paused));
+            if f.fault.is_guest() && running {
+                if guest_done {
+                    continue;
+                }
+                guest_done = true;
+                // Toutes les pannes invité visées d'un coup : l'arbre est reconstruit sans elles.
+                let lifted: Vec<&StoredFault> =
+                    faults.iter().filter(|g| g.fault.is_guest()).collect();
+                let remaining_owned: Vec<Fault> = state::load(&target.instance_dir)
+                    .unwrap_or_default()
+                    .faults
+                    .into_iter()
+                    .filter(|r| !lifted.iter().any(|l| l.id == r.id))
+                    .map(|r| r.fault)
+                    .collect();
+                let remaining: Vec<&Fault> = remaining_owned.iter().collect();
+                match sync_guest(&paths, &metadata, &target, &remaining) {
+                    Ok(()) => {
+                        for l in lifted {
+                            state::update(&paths.metadata, &target.instance_dir, |s| {
+                                s.remove(l.id)
+                            })?;
+                            report.healed.push(Healed {
+                                id: target.fault_id(l.id),
+                                fault: l.fault.clone(),
+                                vanished: false,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        for l in lifted {
+                            report
+                                .failed
+                                .push((target.fault_id(l.id), format!("{err:#}")));
+                        }
+                    }
+                }
+                continue;
+            }
             let result: Result<bool> = match &f.fault {
                 Fault::Crash if running => Ok(true),
                 Fault::Crash => vm::start_vm_async(&target.vm_id).await.map(|()| false),
@@ -465,7 +857,7 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
                     state::update(&paths.metadata, &target.instance_dir, |s| s.remove(f.id))?;
                     report.healed.push(Healed {
                         id,
-                        fault: f.fault,
+                        fault: f.fault.clone(),
                         vanished,
                     });
                 }

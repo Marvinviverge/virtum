@@ -207,6 +207,37 @@ pub enum ChaosAction {
         #[arg(long)]
         bps: Option<String>,
     },
+    /// Add latency to the outgoing traffic of a VM (in the guest, with tc)
+    Latency {
+        /// VM id or name
+        vm: String,
+        /// Added delay: ms, s, min (e.g. `200ms`)
+        #[arg(long)]
+        delay: String,
+        /// Random variation around the delay (e.g. `50ms`)
+        #[arg(long)]
+        jitter: Option<String>,
+        /// Only towards these machines of the same lab (default: all traffic)
+        #[arg(long, value_name = "VM", num_args = 1..)]
+        to: Vec<String>,
+    },
+    /// Drop a share of the outgoing packets of a VM (in the guest, with tc)
+    Loss {
+        /// VM id or name
+        vm: String,
+        /// Share of packets dropped, 0.1 to 100 (e.g. `10`)
+        #[arg(long)]
+        percent: String,
+        /// Only towards these machines of the same lab (default: all traffic)
+        #[arg(long, value_name = "VM", num_args = 1..)]
+        to: Vec<String>,
+    },
+    /// Cut all traffic between machines of a lab, both ways (every pair of the VMs given)
+    Partition {
+        /// Machines of the same lab (at least two)
+        #[arg(value_name = "VM", num_args = 2..)]
+        vms: Vec<String>,
+    },
     /// List active faults, checking that each is really in place
     Status {
         /// VM id or name, or a fault (`web/2`) (default: the lab of the Virtumfile, else every VM)

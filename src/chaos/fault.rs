@@ -9,6 +9,8 @@ use crate::tr;
 const MIN_RATE_BITS: u64 = 8_000;
 /// Octets par seconde minimaux pour un disque lent (`--bps`).
 const MIN_DISK_BYTES: u64 = 4_096;
+/// Délai maximal (`--delay`), en millisecondes.
+const MAX_DELAY_MS: u32 = 60_000;
 
 /// Une panne et ses paramètres, tels qu'enregistrés dans `chaos.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,28 @@ pub enum Fault {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes_per_sec: Option<u64>,
     },
+    /// Délai ajouté au trafic sortant (dans l'invité, `tc netem`).
+    Latency {
+        delay_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jitter_ms: Option<u32>,
+        /// Seulement vers ces VM (ids) ; vide : tout le trafic.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+    },
+    /// Perte de paquets sortants (dans l'invité, `tc netem`), en pour mille.
+    Loss {
+        per_mille: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+    },
+    /// Plus aucun échange avec ces VM (dans l'invité, sur chaque machine citée).
+    Partition {
+        /// Ids des autres VM de la partition.
+        peers: Vec<String>,
+        /// Commun aux entrées de la même partition sur chaque machine.
+        group: String,
+    },
 }
 
 impl Fault {
@@ -43,12 +67,44 @@ impl Fault {
             Self::Freeze => "freeze",
             Self::Crash => "crash",
             Self::SlowDisk { .. } => "slow-disk",
+            Self::Latency { .. } => "latency",
+            Self::Loss { .. } => "loss",
+            Self::Partition { .. } => "partition",
         }
     }
 
-    /// Paramètres lisibles (`2 Mbit/s`, `50 IOPS`), vide sans paramètre.
-    pub fn detail(&self) -> String {
+    /// Panne appliquée dans l'invité (`tc`), et non par le moteur de VM.
+    pub fn is_guest(&self) -> bool {
+        matches!(
+            self,
+            Self::Latency { .. } | Self::Loss { .. } | Self::Partition { .. }
+        )
+    }
+
+    /// Paramètres lisibles (`2 Mbit/s`, `200 ms vers db`), vide sans paramètre. `name`
+    /// donne le nom affiché d'une VM à partir de son id.
+    pub fn detail(&self, name: &dyn Fn(&str) -> String) -> String {
+        let names = |ids: &[String]| ids.iter().map(|id| name(id)).collect::<Vec<_>>().join(", ");
+        let towards = |ids: &[String]| {
+            if ids.is_empty() {
+                String::new()
+            } else {
+                tr!(fr: " vers {}", en: " to {}", names(ids))
+            }
+        };
         match self {
+            Self::Latency {
+                delay_ms,
+                jitter_ms,
+                to,
+            } => {
+                let jitter = jitter_ms.map_or(String::new(), |j| format!(" ±{j} ms"));
+                format!("{delay_ms} ms{jitter}{}", towards(to))
+            }
+            Self::Loss { per_mille, to } => {
+                format!("{} %{}", format_per_mille(*per_mille), towards(to))
+            }
+            Self::Partition { peers, .. } => format!("↔ {}", names(peers)),
             Self::Bandwidth { rate_bits } => format_rate(*rate_bits),
             Self::SlowDisk {
                 iops,
@@ -67,9 +123,87 @@ impl Fault {
         }
     }
 
-    /// Une seule panne de ce type par machine : une nouvelle demande la remplace.
+    /// Une seule panne de ce type par machine : une nouvelle demande la remplace. Les
+    /// partitions s'additionnent (une par groupe de machines).
     pub(crate) fn same_kind(&self, other: &Fault) -> bool {
-        self.kind() == other.kind()
+        self.kind() == other.kind() && !matches!(self, Self::Partition { .. })
+    }
+}
+
+/// Durée saisie (`200ms`, `2s`, `1min`), en millisecondes.
+pub fn parse_duration_ms(text: &str, option: &str) -> Result<u32> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(n) = lower.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = lower.strip_suffix("min") {
+        (n, 60_000)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n, 1_000)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let ms = number
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor));
+    match ms {
+        Some(ms) if (1..=MAX_DELAY_MS).contains(&ms) => Ok(ms),
+        Some(_) => bail!(tr!(
+            fr: "{option} : {text} hors de 1 ms à 60 s. Exemple : {option} 200ms",
+            en: "{option}: {text} is outside 1 ms to 60 s. Example: {option} 200ms",
+        )),
+        None => bail!(tr!(
+            fr: "{option} : durée illisible '{text}'. Unités : ms, s, min. Exemple : {option} 200ms",
+            en: "{option}: cannot read the duration '{text}'. Units: ms, s, min. Example: {option} 200ms",
+        )),
+    }
+}
+
+/// Pourcentage saisi (`10`, `2.5`, `10%`), au dixième près, en pour mille (1 à 1000).
+pub fn parse_percent(text: &str) -> Result<u32> {
+    let clean = text.trim().trim_end_matches('%').trim().replace(',', ".");
+    let per_mille = clean
+        .parse::<f64>()
+        .ok()
+        .filter(|p| p.is_finite())
+        .map(|p| (p * 10.0).round())
+        .filter(|p| (1.0..=1000.0).contains(p));
+    match per_mille {
+        // Borné ci-dessus : la conversion est exacte.
+        Some(p) => Ok(p as u32),
+        None => bail!(tr!(
+            fr: "--percent : {text} hors de 0,1 à 100. Exemple : --percent 10",
+            en: "--percent: {text} is outside 0.1 to 100. Example: --percent 10",
+        )),
+    }
+}
+
+/// Latence : délai, gigue éventuelle (au plus le délai).
+pub fn latency(delay: &str, jitter: Option<&str>, to: Vec<String>) -> Result<Fault> {
+    let delay_ms = parse_duration_ms(delay, "--delay")?;
+    let jitter_ms = jitter
+        .map(|j| parse_duration_ms(j, "--jitter"))
+        .transpose()?;
+    if jitter_ms.is_some_and(|j| j > delay_ms) {
+        bail!(tr!(
+            fr: "--jitter ne peut pas dépasser --delay ({delay}).",
+            en: "--jitter cannot exceed --delay ({delay}).",
+        ));
+    }
+    Ok(Fault::Latency {
+        delay_ms,
+        jitter_ms,
+        to,
+    })
+}
+
+/// `12.5` pour 125 ‰ ; `10` pour 100 ‰.
+pub(crate) fn format_per_mille(per_mille: u32) -> String {
+    if per_mille.is_multiple_of(10) {
+        format!("{}", per_mille / 10)
+    } else {
+        format!("{}.{}", per_mille / 10, per_mille % 10)
     }
 }
 
@@ -224,17 +358,57 @@ mod tests {
             Fault::Bandwidth {
                 rate_bits: 2_000_000
             }
-            .detail(),
+            .detail(&|id| id.to_string()),
             "2 Mbit/s"
         );
-        assert_eq!(Fault::Bandwidth { rate_bits: 1_500 }.detail(), "1500 bit/s");
+        assert_eq!(
+            Fault::Bandwidth { rate_bits: 1_500 }.detail(&|id| id.to_string()),
+            "1500 bit/s"
+        );
         let disk = Fault::SlowDisk {
             iops: Some(50),
             bytes_per_sec: Some(1_048_576),
         };
-        assert_eq!(disk.detail(), "50 IOPS, 1 Mio/s");
+        assert_eq!(disk.detail(&|id| id.to_string()), "50 IOPS, 1 Mio/s");
         assert_eq!(disk.kind(), "slow-disk");
-        assert_eq!(Fault::Freeze.detail(), "");
+        assert_eq!(Fault::Freeze.detail(&|id| id.to_string()), "");
+    }
+
+    #[test]
+    fn durations_percents_and_latency() {
+        assert_eq!(parse_duration_ms("200ms", "--delay").unwrap(), 200);
+        assert_eq!(parse_duration_ms("2s", "--delay").unwrap(), 2_000);
+        assert_eq!(parse_duration_ms("1min", "--delay").unwrap(), 60_000);
+        assert_eq!(parse_duration_ms("50", "--delay").unwrap(), 50);
+        assert!(parse_duration_ms("2h", "--delay").is_err());
+        assert!(parse_duration_ms("61s", "--delay").is_err());
+        assert!(parse_duration_ms("0ms", "--delay").is_err());
+        assert_eq!(parse_percent("10").unwrap(), 100);
+        assert_eq!(parse_percent("2.5%").unwrap(), 25);
+        assert_eq!(parse_percent("0,1").unwrap(), 1);
+        assert_eq!(parse_percent("100").unwrap(), 1000);
+        assert!(parse_percent("0").is_err());
+        assert!(parse_percent("120").is_err());
+        assert!(parse_percent("NaN").is_err());
+        assert!(latency("100ms", Some("200ms"), vec![]).is_err());
+        let names = |id: &str| id.replace("vm-", "");
+        let fault = latency("200ms", Some("50ms"), vec!["vm-db".into()]).unwrap();
+        assert_eq!(fault.detail(&names), "200 ms ±50 ms vers db");
+        let loss = Fault::Loss {
+            per_mille: 125,
+            to: vec![],
+        };
+        assert_eq!(loss.detail(&names), "12.5 %");
+        let partition = Fault::Partition {
+            peers: vec!["vm-db".into(), "vm-cache".into()],
+            group: "vm-web/1".into(),
+        };
+        assert_eq!(partition.detail(&names), "↔ db, cache");
+        assert!(
+            !partition.same_kind(&partition.clone()),
+            "les partitions s'additionnent"
+        );
+        assert!(partition.is_guest() && !Fault::Freeze.is_guest());
     }
 
     #[test]
