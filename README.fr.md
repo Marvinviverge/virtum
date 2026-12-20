@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 20/12/2026 | **Pannes provoquées** (`virtum chaos`) : latence, perte, partition, débit, coupure, gel, arrêt brutal et disque lent sur un lab en marche, puis tout réparer d'une commande. |
 | [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 20/12/2026 | **Windows 11 (WSL2)** validé, Windows Famille compris ; une VM coupée brutalement juste après sa création ne perd plus son réseau. |
 | [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 28/11/2026 | **Ubuntu 22.04 et 26.04** validés : les VM démarrent avec un QEMU antérieur à 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 26/11/2026 | **Fedora et Arch Linux** validés ; ports corrigés sur les systèmes sans `which` ; dossiers partagés sur Arch. |

@@ -35,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 2026-12-20 | **Fault injection** (`virtum chaos`): latency, loss, partition, bandwidth, link cut, freeze, crash and slow disk on a running lab, then fix everything with one command. |
 | [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 2026-12-20 | **Windows 11 (WSL2)** validated, Windows Home included; a VM powered off abruptly right after creation no longer loses its network. |
 | [**1.4.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.2) · 2026-11-28 | **Ubuntu 22.04 and 26.04** validated: VMs start on QEMU older than 7.2. |
 | [**1.4.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.1) · 2026-11-26 | **Fedora and Arch Linux** validated; ports fixed on systems without `which`; shared folders on Arch. |

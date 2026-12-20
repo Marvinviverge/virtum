@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version
       description: Sortie de `virtum --version`. / Output of `virtum --version`.
-      placeholder: virtum 1.4.3
+      placeholder: virtum 1.5.0
     validations:
       required: true
   - type: textarea
