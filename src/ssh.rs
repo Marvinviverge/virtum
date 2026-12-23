@@ -562,7 +562,15 @@ pub fn ssh_run_provision_command(
     opts: &SshSessionOpts,
 ) -> Result<()> {
     let remote = remote_provision_shell_command(command);
-    ssh_run_remote_command(private_key, user, host, port, &remote, opts, true)
+    ssh_run_remote_command(
+        private_key,
+        user,
+        host,
+        port,
+        &remote,
+        opts,
+        PROVISION_COMMAND_DEADLINE,
+    )
 }
 
 /// Exécute `sudo -n` + argv sur la VM (chemins en arguments séparés).
@@ -577,7 +585,15 @@ pub fn ssh_run_sudo_argv(
     let mut remote_parts = vec!["sudo", "-n"];
     remote_parts.extend(argv);
     let remote = remote_parts.join(" ");
-    ssh_run_remote_command(private_key, user, host, port, &remote, opts, true)
+    ssh_run_remote_command(
+        private_key,
+        user,
+        host,
+        port,
+        &remote,
+        opts,
+        SHORT_COMMAND_DEADLINE,
+    )
 }
 
 fn ssh_run_remote_command(
@@ -587,7 +603,7 @@ fn ssh_run_remote_command(
     port: u16,
     remote: &str,
     opts: &SshSessionOpts,
-    batch_mode: bool,
+    deadline: Duration,
 ) -> Result<()> {
     let key = path_arg(private_key)?;
     let target = format!("{user}@{host}");
@@ -595,16 +611,30 @@ fn ssh_run_remote_command(
 
     let mut cmd = Command::new("ssh");
     cmd.arg("-i").arg(key);
-    append_security_opts(&mut cmd, opts, batch_mode)?;
+    append_security_opts(&mut cmd, opts, true)?;
     if port != 22 {
         cmd.arg("-p").arg(&port_str);
     }
     cmd.arg(&target).arg(remote);
+    finish_remote_command(cmd, deadline, &target, opts)
+}
 
-    let output = cmd.output().with_context(
-        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+/// Exécute une commande distante dont la sortie standard ne sert pas ; stderr (plafonné)
+/// sert au message d'erreur.
+fn finish_remote_command(
+    cmd: Command,
+    deadline: Duration,
+    target: &str,
+    opts: &SshSessionOpts,
+) -> Result<()> {
+    let output = run_bounded(
+        cmd,
+        None,
+        deadline,
+        Capture::Discard,
+        Capture::Head(STDERR_KEEP),
+        target,
     )?;
-
     if output.status.success() {
         return Ok(());
     }
@@ -618,6 +648,172 @@ fn ssh_run_remote_command(
         output.status.code().unwrap_or(-1)
     ))
 }
+
+/// Ce qu'on garde d'un flux de sortie de `ssh`.
+#[derive(Debug, Clone, Copy)]
+enum Capture {
+    /// Ne pas le lire (`/dev/null`).
+    Discard,
+    /// Le garder en entier ; au-delà de `n` octets, la session est tuée (erreur).
+    Bounded(usize),
+    /// Garder les `n` premiers octets puis lire le reste sans le garder (messages d'erreur
+    /// d'une commande bavarde : on ne tue pas pour ça).
+    Head(usize),
+}
+
+/// Résultat de [`run_bounded`].
+struct BoundedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn capture_stdio(c: Capture) -> Stdio {
+    match c {
+        Capture::Discard => Stdio::null(),
+        _ => Stdio::piped(),
+    }
+}
+
+/// Lit un flux selon `capture`. Renvoie `Err(())` si une limite `Bounded` est dépassée.
+fn read_captured(mut r: impl std::io::Read, capture: Capture) -> std::result::Result<Vec<u8>, ()> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    match capture {
+        Capture::Discard => {}
+        Capture::Bounded(n) => {
+            let _ = (&mut r).take(n as u64 + 1).read_to_end(&mut buf);
+            if buf.len() > n {
+                return Err(());
+            }
+        }
+        Capture::Head(n) => {
+            let _ = (&mut r).take(n as u64).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+        }
+    }
+    Ok(buf)
+}
+
+/// Lance `cmd` (un `ssh` vers un invité, qui n'est pas de confiance) avec une échéance côté
+/// hôte et des sorties plafonnées : un invité qui garde la session ouverte ou répond sans
+/// fin ne bloque pas Virtum et ne lui fait pas consommer de mémoire sans limite. L'entrée
+/// est écrite par un fil à part (un invité qui ne la lit pas ne bloque rien). À l'échéance
+/// ou au dépassement d'une limite, `ssh` est tué puis récolté.
+fn run_bounded(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    deadline: Duration,
+    out: Capture,
+    err: Capture,
+    target: &str,
+) -> Result<BoundedOutput> {
+    use std::sync::mpsc;
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(capture_stdio(out))
+    .stderr(capture_stdio(err));
+    let mut child = cmd.spawn().with_context(
+        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+    )?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&input);
+        });
+    }
+    let (tx, rx) = mpsc::channel::<(bool, std::result::Result<Vec<u8>, ()>)>();
+    let mut readers = 0;
+    if let Some(pipe) = child.stdout.take() {
+        let tx = tx.clone();
+        readers += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send((true, read_captured(pipe, out)));
+        });
+    }
+    if let Some(pipe) = child.stderr.take() {
+        let tx = tx.clone();
+        readers += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send((false, read_captured(pipe, err)));
+        });
+    }
+    drop(tx);
+    let start = std::time::Instant::now();
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let too_long = || {
+        anyhow::anyhow!(tr!(
+            fr: "Sortie trop longue de {target} : session SSH arrêtée.",
+            en: "Output from {target} too long: SSH session stopped."
+        ))
+    };
+    let timed_out = || {
+        anyhow::anyhow!(tr!(
+            fr: "{target} n'a pas répondu en {} s : session SSH arrêtée.",
+            en: "{target} did not answer within {} s: SSH session stopped.",
+            deadline.as_secs()
+        ))
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    // Les lecteurs finissent quand ssh ferme ses sorties (fin normale ou mort).
+    while readers > 0 {
+        let left = deadline.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+            Ok((is_out, Ok(data))) => {
+                readers -= 1;
+                if is_out {
+                    stdout = data;
+                } else {
+                    stderr = data;
+                }
+            }
+            Ok((_, Err(()))) => {
+                kill(&mut child);
+                return Err(too_long());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() >= deadline => {
+                kill(&mut child);
+                return Err(timed_out());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = loop {
+        if let Some(status) = child.try_wait().with_context(
+            || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+        )? {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            kill(&mut child);
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Échéance d'une commande de provision (`provision:` du Virtumfile) : longue, une
+/// installation de paquets peut prendre du temps, mais jamais infinie.
+const PROVISION_COMMAND_DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// Échéance des commandes courtes vers l'invité (montages, `sync`, sonde).
+const SHORT_COMMAND_DEADLINE: Duration = Duration::from_secs(120);
+/// Échéance de la sonde d'authentification SSH.
+const PROBE_DEADLINE: Duration = Duration::from_secs(45);
+/// Octets de stderr gardés pour un message d'erreur.
+const STDERR_KEEP: usize = 64 * 1024;
 
 /// Ligne de commande pour le shell distant : chaque argument entre apostrophes, passé
 /// tel quel (`'it'\''s'` pour `it's`).
@@ -637,9 +833,32 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+/// Limites d'une commande exécutée dans une VM ([`ssh_exec_limited`]). L'invité n'est pas
+/// de confiance : il peut garder la session ouverte ou répondre sans fin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecLimits {
+    /// Échéance côté hôte : au-delà, la session est tuée et [`ssh_exec_limited`] échoue.
+    pub deadline: Duration,
+    /// Taille maximale de stdout et de stderr (chacun) : au-delà, la session est tuée et
+    /// [`ssh_exec_limited`] échoue.
+    pub max_output: usize,
+}
+
+impl Default for ExecLimits {
+    /// 120 s et 16 Mio par flux : les limites de [`ssh_exec`].
+    fn default() -> Self {
+        Self {
+            deadline: Duration::from_secs(120),
+            max_output: 16 * 1024 * 1024,
+        }
+    }
+}
+
 /// Exécute `remote` dans la VM (SSH non interactif, délai de connexion court) et renvoie
 /// sa sortie, quel que soit son code de sortie. `stdin` est envoyé sur son entrée standard.
-/// Erreur seulement si SSH lui-même échoue (VM injoignable, clé d'hôte différente).
+/// Erreur si SSH lui-même échoue (VM injoignable, clé d'hôte différente), ou si la
+/// commande dépasse les limites par défaut ([`ExecLimits::default`] : 120 s, 16 Mio par
+/// flux). Pour d'autres limites : [`ssh_exec_limited`].
 pub fn ssh_exec(
     private_key: &Path,
     user: &str,
@@ -649,7 +868,30 @@ pub fn ssh_exec(
     stdin: Option<&[u8]>,
     opts: &SshSessionOpts,
 ) -> Result<ExecOutput> {
-    use std::io::Write;
+    ssh_exec_limited(
+        private_key,
+        user,
+        host,
+        port,
+        remote,
+        stdin,
+        opts,
+        ExecLimits::default(),
+    )
+}
+
+/// [`ssh_exec`] avec des limites choisies.
+#[allow(clippy::too_many_arguments)]
+pub fn ssh_exec_limited(
+    private_key: &Path,
+    user: &str,
+    host: &str,
+    port: u16,
+    remote: &str,
+    stdin: Option<&[u8]>,
+    opts: &SshSessionOpts,
+    limits: ExecLimits,
+) -> Result<ExecOutput> {
     let key = path_arg(private_key)?;
     let target = format!("{user}@{host}");
     let mut cmd = Command::new("ssh");
@@ -660,25 +902,14 @@ pub fn ssh_exec(
     if port != 22 {
         cmd.arg("-p").arg(port.to_string());
     }
-    cmd.arg(&target)
-        .arg(remote)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(
-        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
-    )?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input).with_context(
-            || tr!(fr: "Envoi vers ssh ({target}) impossible", en: "Cannot write to ssh ({target})"),
-        )?;
-    }
-    let output = child.wait_with_output().with_context(
-        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
+    cmd.arg(&target).arg(remote);
+    let output = run_bounded(
+        cmd,
+        stdin,
+        limits.deadline,
+        Capture::Bounded(limits.max_output),
+        Capture::Bounded(limits.max_output),
+        &target,
     )?;
     let stderr = crate::output::sanitize_terminal(&String::from_utf8_lossy(&output.stderr));
     // 255 : échec de ssh lui-même (connexion, authentification, clé d'hôte).
@@ -719,23 +950,7 @@ pub fn ssh_run_command(
         cmd.arg("-p").arg(&port_str);
     }
     cmd.arg(&target).arg("bash").arg("-lc").arg(command);
-
-    let output = cmd.output().with_context(
-        || tr!(fr: "Impossible d'exécuter ssh vers {target}", en: "Cannot run ssh to {target}"),
-    )?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = crate::output::sanitize_terminal(&String::from_utf8_lossy(&output.stderr));
-    if let Some(msg) = map_ssh_host_key_error(&stderr, opts) {
-        bail!("{msg}");
-    }
-    bail!(tr!(
-        fr: "Commande distante échouée (code {}): {stderr}",
-        en: "Remote command failed (code {}): {stderr}",
-        output.status.code().unwrap_or(-1)
-    ))
+    finish_remote_command(cmd, SHORT_COMMAND_DEADLINE, &target, opts)
 }
 
 /// Vérifie que l'authentification par clé Virtum fonctionne (cloud-init terminé).
@@ -760,12 +975,18 @@ pub fn ssh_auth_probe(
         cmd.arg("-p").arg(port.to_string());
     }
     cmd.arg(&target).arg("true");
-
-    cmd.stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    // stdin nul : rien de ce que l'utilisateur tape ne part vers l'invité. Échéance côté
+    // hôte : un invité qui garde la session ouverte ne bloque pas l'attente.
+    run_bounded(
+        cmd,
+        None,
+        PROBE_DEADLINE,
+        Capture::Discard,
+        Capture::Discard,
+        &target,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 /// Délai de connexion TCP pour choisir le port SSH joignable.
@@ -919,6 +1140,103 @@ pub fn ssh_option_strings(opts: &SshSessionOpts) -> (String, String) {
 mod tests {
     use super::*;
 
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(script);
+        c
+    }
+
+    /// Audit run-5 : un invité qui garde la session ouverte est coupé à l'échéance.
+    #[test]
+    fn bounded_run_stops_at_the_deadline() {
+        let start = std::time::Instant::now();
+        let r = run_bounded(
+            sh("sleep 30 & sleep 30"),
+            None,
+            Duration::from_secs(1),
+            Capture::Bounded(1024),
+            Capture::Bounded(1024),
+            "test",
+        );
+        assert!(r.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Audit run-5 : une réponse sans fin est coupée au plafond, mémoire bornée.
+    #[test]
+    fn bounded_run_stops_endless_output() {
+        let start = std::time::Instant::now();
+        let r = run_bounded(
+            sh("cat /dev/zero"),
+            None,
+            Duration::from_secs(30),
+            Capture::Bounded(64 * 1024),
+            Capture::Bounded(1024),
+            "test",
+        );
+        assert!(format!("{:#}", r.err().unwrap()).contains("test"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// stderr bavard : on en garde le début, sans tuer la commande ; le code est rendu.
+    #[test]
+    fn bounded_run_keeps_the_head_of_stderr() {
+        let out = run_bounded(
+            sh("head -c 200000 /dev/zero >&2; exit 3"),
+            None,
+            Duration::from_secs(30),
+            Capture::Discard,
+            Capture::Head(100),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(out.stderr.len(), 100);
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    /// L'entrée est écrite à part : un invité qui ne la lit pas ne bloque rien ; un invité
+    /// qui la lit la reçoit en entier.
+    #[test]
+    fn bounded_run_writes_stdin_without_blocking() {
+        let big = vec![b'x'; 8 * 1024 * 1024];
+        let out = run_bounded(
+            sh("exit 0"),
+            Some(&big),
+            Duration::from_secs(10),
+            Capture::Bounded(1024),
+            Capture::Bounded(1024),
+            "test",
+        )
+        .unwrap();
+        assert!(out.status.success());
+        let out = run_bounded(
+            sh("cat"),
+            Some(b"bonjour"),
+            Duration::from_secs(10),
+            Capture::Bounded(1024),
+            Capture::Bounded(1024),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(out.stdout, b"bonjour");
+    }
+
+    /// Audit run-5 : sans entrée fournie (sonde d'authentification), stdin est /dev/null :
+    /// rien de ce que l'utilisateur tape ne part vers l'invité.
+    #[test]
+    fn bounded_run_without_input_gives_dev_null() {
+        let out = run_bounded(
+            sh("readlink /proc/self/fd/0"),
+            None,
+            Duration::from_secs(10),
+            Capture::Bounded(1024),
+            Capture::Bounded(1024),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/dev/null");
+    }
+
     fn stopped_instance(lab: Option<&str>) -> Instance {
         let mut instance: Instance = serde_json::from_str(
             r#"{"id":"vm-39c32f26cb1b","name":"app","os":"ubuntu-24.04","status":"stopped",
@@ -978,8 +1296,7 @@ mod tests {
 
     #[test]
     fn ensure_ssh_keypair_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!("virtum-ssh-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ssh-test");
         fs::create_dir_all(&dir).unwrap();
 
         let paths1 = ensure_ssh_keypair(&dir).unwrap();
@@ -1003,7 +1320,7 @@ mod tests {
 
     #[test]
     fn ssh_option_strings_secure_vs_insecure() {
-        let dir = std::env::temp_dir().join(format!("virtum-ssh-opts-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("ssh-opts");
         let opts = SshSessionOpts::new(&dir, false);
         let (strict, kh) = ssh_option_strings(&opts);
         assert_eq!(strict, "StrictHostKeyChecking=accept-new");
@@ -1025,8 +1342,7 @@ mod tests {
         if Command::new("ssh-keygen").arg("-?").output().is_err() {
             return;
         }
-        let root = std::env::temp_dir().join(format!("virtum-hostkey-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::test_env::private_temp_dir("hostkey");
         let dir = root.join("vm-0123abcd");
         fs::create_dir_all(&dir).unwrap();
 

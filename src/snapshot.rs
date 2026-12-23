@@ -102,6 +102,7 @@ async fn resolve_targets(
     let metadata = metadata::load_metadata(&paths.metadata).await?;
     let instances: Vec<Instance> = if vms.is_empty() {
         let path = virtumfile::resolve_virtumfile_path(file)?;
+        crate::mounts::ensure_virtumfile_outside_writable_shares(&path)?;
         let lab = virtumfile::load(&path)?;
         let instances: Vec<Instance> = metadata::instances_for_lab(&metadata, &lab.name)
             .into_iter()

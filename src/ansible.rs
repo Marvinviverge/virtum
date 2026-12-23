@@ -214,13 +214,27 @@ async fn prepare_inventory(
     Ok(path)
 }
 
-/// Lance un programme en héritant stdin/stdout/stderr. Ctrl-C : le signal atteint aussi
-/// l'enfant (même groupe de processus) ; on attend sa fin pour enregistrer l'échec.
+/// Lance un programme (ansible-playbook, ansible-galaxy). stdin est hérité (invites
+/// `vars_prompt`, mot de passe `become`) ; stdout et stderr passent par Virtum, qui les
+/// recopie au terminal sans caractère de contrôle (G7) : une sortie de module écrite par
+/// l'invité (avertissements, exceptions) ne peut pas piloter le terminal. Ctrl-C : le
+/// signal atteint aussi l'enfant (même groupe de processus) ; on attend sa fin pour
+/// enregistrer l'échec.
 async fn run_inherited(mut cmd: tokio::process::Command) -> Result<i32> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().context(tr!(
         fr: "Impossible de lancer la commande",
         en: "Cannot run the command"
     ))?;
+    let out = child
+        .stdout
+        .take()
+        .map(|r| tokio::spawn(relay_sanitized(r, false)));
+    let err = child
+        .stderr
+        .take()
+        .map(|r| tokio::spawn(relay_sanitized(r, true)));
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,
@@ -235,7 +249,71 @@ async fn run_inherited(mut cmd: tokio::process::Command) -> Result<i32> {
             }
         }
     };
+    for task in [out, err].into_iter().flatten() {
+        let _ = task.await;
+    }
     Ok(status.code().unwrap_or(130))
+}
+
+/// Recopie un flux vers stdout ou stderr par morceaux (une invite sans saut de ligne
+/// s'affiche tout de suite), neutralisé par [`crate::output::sanitize_terminal`].
+async fn relay_sanitized(mut reader: impl tokio::io::AsyncRead + Unpin, to_stderr: bool) {
+    use std::io::Write;
+    use tokio::io::AsyncReadExt;
+    let mut pending = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let text = sanitize_stream_chunk(&mut pending, &buf[..n]);
+        write_stream(to_stderr, text.as_bytes());
+    }
+    if !pending.is_empty() {
+        let text = crate::output::sanitize_terminal(&String::from_utf8_lossy(&pending));
+        write_stream(to_stderr, text.as_bytes());
+    }
+    fn write_stream(to_stderr: bool, bytes: &[u8]) {
+        if to_stderr {
+            let mut e = std::io::stderr().lock();
+            let _ = e.write_all(bytes);
+            let _ = e.flush();
+        } else {
+            let mut o = std::io::stdout().lock();
+            let _ = o.write_all(bytes);
+            let _ = o.flush();
+        }
+    }
+}
+
+/// Neutralise un morceau de flux. Une séquence UTF-8 coupée en fin de morceau est gardée
+/// dans `pending` pour le morceau suivant.
+fn sanitize_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    pending.extend_from_slice(chunk);
+    let keep = incomplete_utf8_tail(pending);
+    let split = pending.len() - keep;
+    let text = String::from_utf8_lossy(&pending[..split]).into_owned();
+    pending.drain(..split);
+    crate::output::sanitize_terminal(&text)
+}
+
+/// Longueur d'une séquence UTF-8 commencée mais pas terminée à la fin de `bytes`.
+fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    for k in 1..=3.min(bytes.len()) {
+        let b = bytes[bytes.len() - k];
+        if b & 0xC0 == 0x80 {
+            continue; // octet de continuation : remonter
+        }
+        let needed = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return 0,
+        };
+        return if needed > k { k } else { 0 };
+    }
+    0
 }
 
 /// Chaînes d'un fichier requirements qui peuvent désigner une source, avec la clé qui les
@@ -853,6 +931,22 @@ pub fn provision(file: Option<PathBuf>, args: Vec<String>, insecure_ssh: bool) -
 mod tests {
     use super::*;
 
+    /// Audit run-5 : la sortie d'Ansible (avertissements de module écrits par l'invité) est
+    /// neutralisée avant d'atteindre le terminal, même coupée au milieu d'un caractère.
+    #[test]
+    fn ansible_stream_is_sanitized_across_chunks() {
+        let mut pending = Vec::new();
+        let raw = "[WARNING]: \x1b]0;PWNED\x07 é\n".as_bytes();
+        // Coupure au milieu de « é » (2 octets).
+        let cut = raw.len() - 2;
+        let mut text = sanitize_stream_chunk(&mut pending, &raw[..cut]);
+        assert_eq!(pending.len(), 1);
+        text.push_str(&sanitize_stream_chunk(&mut pending, &raw[cut..]));
+        assert!(pending.is_empty());
+        assert!(!text.contains('\x1b') && !text.contains('\x07'));
+        assert!(text.contains("\\u{1b}]0;PWNED\\u{7} é\n"), "{text}");
+    }
+
     #[test]
     fn requirements_kinds_detects_collections_and_roles() {
         assert_eq!(
@@ -872,9 +966,7 @@ mod tests {
 
     #[test]
     fn state_roundtrip_and_paths() {
-        let root =
-            std::env::temp_dir().join(format!("virtum-ansible-state-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::test_env::private_temp_dir("ansible-state");
         let paths = VirtumPaths {
             root: root.clone(),
             images: root.join("images"),
@@ -925,8 +1017,7 @@ mod tests {
     #[test]
     fn snapshot_excludes_writable_shares() {
         use std::os::unix::fs::symlink;
-        let d = std::env::temp_dir().join(format!("virtum-snapshot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::test_env::private_temp_dir("snapshot");
         let pb = d.join("pb");
         for sub in ["roles/web/tasks", "roles/shared", ".git"] {
             std::fs::create_dir_all(pb.join(sub)).unwrap();

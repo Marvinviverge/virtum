@@ -155,8 +155,7 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("virtum-fsutil-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        let d = crate::test_env::private_temp_dir(&format!("fsutil-{tag}"));
         fs::create_dir_all(&d).unwrap();
         d
     }

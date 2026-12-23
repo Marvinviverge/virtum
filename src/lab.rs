@@ -85,6 +85,17 @@ async fn up_async(
         crate::mounts::ensure_not_nested_across_instances(&paths, &declared, &vf_dir).await?;
     }
     let metadata = metadata::load_metadata(&paths.metadata).await?;
+    // Les erreurs bloquantes de `plan` (accès ou chemins d'un volume modifiés, cartes réseau
+    // changées) arrêtent aussi `up`, avant tout effet : relancer une machine avec son ancien
+    // partage `rw` ou son ancienne carte LAN irait contre le Virtumfile.
+    let blocking = crate::lab_diff::collect_lab_blocking_errors(&lab, &path, &metadata);
+    if !blocking.is_empty() {
+        bail!(tr!(
+            fr: "Le Virtumfile demande des changements que `virtum up` ne peut pas appliquer :\n  {}",
+            en: "The Virtumfile asks for changes that `virtum up` cannot apply:\n  {}",
+            blocking.join("\n  ")
+        ));
+    }
 
     let lab_net = if virtumfile::lab_needs_isolated_network(&lab) {
         // Chevauchement avec un autre réseau (lab, `default`, interface de l'hôte) :
@@ -297,6 +308,7 @@ async fn up_async(
             restart: virtumfile::effective_restart(&lab, machine),
             nic_mac,
             static_ip,
+            project_dir: Some(vf_dir.canonicalize().unwrap_or_else(|_| vf_dir.clone())),
         };
         let hostname = config.hostname_for_vm(&vm_id);
         jobs.push(UpJob::Create {
@@ -935,6 +947,7 @@ async fn rollback_lab_vms(paths: &VirtumPaths, vm_ids: &[String]) {
 
 async fn down_async(file: Option<PathBuf>, destroy: bool, purge: bool) -> Result<()> {
     let path = virtumfile::resolve_virtumfile_path(file)?;
+    crate::mounts::ensure_virtumfile_outside_writable_shares(&path)?;
     let lab = virtumfile::load(&path)?;
     let vf_dir = virtumfile::virtumfile_dir(&path);
     let paths = config::ensure_layout().await?;

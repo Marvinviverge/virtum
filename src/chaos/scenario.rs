@@ -380,6 +380,7 @@ pub(crate) async fn load(path: &Path, virtumfile_path: Option<PathBuf>) -> Resul
             vf.display()
         ));
     }
+    crate::mounts::ensure_virtumfile_outside_writable_shares(&vf)?;
     let lab = virtumfile::load(&vf)?;
     let text = std::fs::read_to_string(path).with_context(|| {
         let path = path.display();

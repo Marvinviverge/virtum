@@ -301,3 +301,34 @@ fn fault_references() {
     assert!(split_fault_ref("web/x").is_err());
     assert!(split_fault_ref("/2").is_err());
 }
+
+/// Audit run-5 : un invité injoignable (ici sans adresse) fait échouer la levée de sa
+/// panne invité, sans empêcher celle des pannes hôte, les siennes comme celles des autres
+/// machines (levées dans une première passe, avant toute synchronisation par l'invité).
+#[test]
+fn host_faults_are_lifted_everywhere_before_guest_syncs() {
+    let env = env();
+    env.apply("web", MBIT2).unwrap();
+    env.apply("db", Fault::Disconnect).unwrap();
+    // Panne invité enregistrée sur web (l'appliquer passerait par SSH).
+    let web = env.target("web");
+    state::update(&env.paths.metadata, &web.instance_dir, |s| {
+        let id = s.add_pending(Fault::Latency {
+            delay_ms: 100,
+            jitter_ms: None,
+            to: Vec::new(),
+        });
+        s.confirm(id);
+    })
+    .unwrap();
+
+    let report = env.heal(Scope::All);
+    let healed: Vec<&str> = report.healed.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(healed, ["web/1", "db/1"]);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, "web/2");
+    assert_eq!(
+        env.hv.vm("vm-aaaa00000002").unwrap().chaos,
+        ChaosReadings::default()
+    );
+}

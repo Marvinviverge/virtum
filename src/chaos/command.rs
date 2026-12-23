@@ -367,6 +367,7 @@ async fn scope(targets: &[String], file: Option<PathBuf>) -> Result<Scope> {
     if targets.is_empty() {
         let path = file.unwrap_or_else(|| PathBuf::from(virtumfile::DEFAULT_VIRTUMFILE));
         if path.is_file() {
+            crate::mounts::ensure_virtumfile_outside_writable_shares(&path)?;
             return Ok(Scope::Lab(virtumfile::load(&path)?.name));
         }
         return Ok(Scope::All);
