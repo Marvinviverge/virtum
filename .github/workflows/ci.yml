@@ -213,9 +213,22 @@ jobs:
           sudo virsh -c qemu:///system net-autostart default
           sudo virsh -c qemu:///system net-info default | grep -q 'Active:.*yes' || sudo virsh -c qemu:///system net-start default
 
+      # Debian, Fedora et Arch donnent le disque d'une VM en marche à un groupe propre à QEMU
+      # (Ubuntu : kvm), et virsh y traduit sa sortie. Les runners sont tous sous Ubuntu en
+      # anglais : sans cette étape, ces deux différences ne seraient jamais testées.
+      - name: Imiter Debian, en français
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libvirt-l10n locales
+          sudo locale-gen fr_FR.UTF-8
+          echo 'group = "libvirt-qemu"' | sudo tee -a /etc/libvirt/qemu.conf
+          sudo systemctl restart libvirtd
+          echo LANG=fr_FR.UTF-8 >> "$GITHUB_ENV"
+          LANG=fr_FR.UTF-8 sudo --preserve-env=LANG virsh -c qemu:///system net-info default | grep 'Actif'
+
       # sudo -u relit les groupes du compte : libvirt et kvm, sans nouvelle session.
       - name: Test d'intégration
-        run: sudo -u "$USER" env "PATH=$PATH" "HOME=$HOME" VIRTUM_BIN=/usr/bin/virtum bash scripts/ci-integration.sh
+        run: sudo -u "$USER" env "PATH=$PATH" "HOME=$HOME" "LANG=$LANG" VIRTUM_BIN=/usr/bin/virtum bash scripts/ci-integration.sh
 
       - name: Journaux libvirt en cas d'échec
         if: failure()

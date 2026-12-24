@@ -30,6 +30,7 @@ mod doctor;
 mod domain;
 mod network;
 mod ownership;
+mod packages;
 mod ports;
 mod shares;
 mod wsl;

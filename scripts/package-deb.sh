@@ -69,7 +69,7 @@ Version: $VERSION
 Architecture: amd64
 Maintainer: Virtum <contact@virtum.dev>
 Installed-Size: $SIZE_KB
-Depends: libc6 (>= 2.34), libgcc-s1, libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, cloud-image-utils, openssh-client, socat
+Depends: libc6 (>= 2.34), libgcc-s1, libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, cloud-image-utils, openssh-client, socat, acl
 Recommends: virtiofsd, bubblewrap
 Suggests: ansible-core | ansible, ufw
 Section: admin

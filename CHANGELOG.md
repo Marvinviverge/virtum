@@ -6,9 +6,11 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
 ### Corrections
 
-- **Poste dans une autre langue que l'anglais** : Virtum lisait la sortie de `virsh` en anglais, alors que `virsh` la traduit quand les traductions de libvirt sont installées (Fedora, par exemple). `virtum doctor` déclarait le réseau `default` arrêté, et l'état des VM n'était pas reconnu. Les outils dont Virtum lit la sortie sont maintenant toujours lancés en anglais (issue 36).
+- **Poste dans une autre langue que l'anglais** : Virtum lisait la sortie de `virsh` en anglais, alors que `virsh` la traduit quand les traductions de libvirt sont installées (vérifié sur Fedora et Debian). `virtum doctor` déclarait le réseau `default` arrêté, et l'état des VM n'était pas reconnu. Les outils dont Virtum lit la sortie sont maintenant toujours lancés en anglais (issue 36).
 - **Fedora avec `setfacl`** : aucune VM ne pouvait être créée (« setfacl u:libvirt-qemu:rx failed »). Le compte de QEMU s'appelle `qemu` sur Fedora, RHEL et openSUSE, `libvirt-qemu` ailleurs : Virtum prend celui qui existe (issue 37).
-- **Instantanés sur Fedora** : depuis la 1.5.1, `virtum snapshot` échouait sur une VM en marche (« Permission denied » sur `disk.qcow2`). L'utilisateur garde maintenant un accès à son nom au disque de ses VM ; les autres comptes n'en ont toujours aucun. Le paquet `acl` est nécessaire sur Fedora.
+- **Instantanés d'une VM en marche sur Debian, Fedora et Arch** : depuis la 1.5.1, `virtum snapshot` échouait (« Permission denied » sur `disk.qcow2`), car libvirt y attribue le disque à un groupe propre à QEMU. L'utilisateur garde maintenant un accès à son nom au disque de ses VM ; les autres comptes n'en ont toujours aucun. Le paquet `acl` devient nécessaire : le `.deb` l'installe, `virtum doctor` le vérifie. Une VM déjà en marche pendant la mise à jour doit être arrêtée puis relancée une fois.
+- **`virtum doctor` avec une VM en marche** : sur ces mêmes systèmes, le contrôle « Images de base des VM » échouait et conseillait à tort de recréer la VM. Il ne donne plus ce conseil que si l'image de base manque vraiment.
+- **Conseils d'installation** : `virtum doctor` et les messages d'erreur donnent la commande et le nom de paquet de la distribution (`apt`, `dnf` ou `pacman`), au lieu de `sudo apt install` partout. `doctor` ne réclame plus la règle AppArmor sur un hôte sans AppArmor.
 - **Sortie coupée** : une commande dont la sortie est fermée avant la fin (`virtum ps | head -1`) ne plante plus avec « failed printing to stdout: Broken pipe » et le code 101. La fin de l'affichage est perdue, mais la commande va au bout de son travail : `virtum up | head` ne laisse pas un lab à moitié créé.
 
 ## [1.5.1] - 2026-12-24

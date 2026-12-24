@@ -56,11 +56,12 @@ pub fn ensure_virtiofsd_usable() -> Result<PathBuf> {
     let Some(path) = resolve_virtiofsd_path() else {
         bail!(tr!(
             fr: "Dossiers partagés (`mounts:`) indisponibles : virtiofsd est absent. \
-             Installez-le (sudo apt install virtiofsd) ; le paquet n'existe pas sur Debian 12 \
+             Installez-le ({}) ; le paquet n'existe pas sur Debian 12 \
              ni Ubuntu 22.04. Sinon, retirez `mounts:` du Virtumfile.",
             en: "Shared folders (`mounts:`) unavailable: virtiofsd is missing. \
-             Install it (sudo apt install virtiofsd); the package does not exist on Debian 12 \
-             or Ubuntu 22.04. Otherwise, remove `mounts:` from the Virtumfile."
+             Install it ({}); the package does not exist on Debian 12 \
+             or Ubuntu 22.04. Otherwise, remove `mounts:` from the Virtumfile.",
+            crate::host_packages::install_command(super::packages::VIRTIOFSD)
         ));
     };
     let works = Command::new(&path)
@@ -242,10 +243,11 @@ fn start_virtiofsd(
 
     let virtiofsd = resolve_virtiofsd_path().with_context(|| {
         tr!(
-            fr: "virtiofsd introuvable. Installez le paquet virtiofsd (sudo apt install virtiofsd) \
+            fr: "virtiofsd introuvable. Installez le paquet virtiofsd ({}) \
          puis relancez `virtum doctor`.",
-            en: "virtiofsd not found. Install the virtiofsd package (sudo apt install virtiofsd) \
-         then run `virtum doctor` again."
+            en: "virtiofsd not found. Install the virtiofsd package ({}) \
+         then run `virtum doctor` again.",
+            crate::host_packages::install_command(super::packages::VIRTIOFSD)
         )
     })?;
 

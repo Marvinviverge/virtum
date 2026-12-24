@@ -47,10 +47,7 @@ pub fn run() -> i32 {
     results.push(check_binary(
         "ssh",
         &["-V"],
-        &tr!(
-            fr: "Installez openssh-client (ex. sudo apt install openssh-client).",
-            en: "Install openssh-client (e.g. sudo apt install openssh-client)."
-        ),
+        &crate::host_packages::install_hint(crate::host_packages::SSH_CLIENT),
     ));
     results.extend(hv.doctor_host_checks(&paths));
     results.push(check_vm_base_images(&paths));
@@ -102,9 +99,10 @@ fn check_ansible() -> CheckResult {
             .to_string(),
         _ => tr!(
             fr: "absent (optionnel : requis seulement pour la section `ansible:` du Virtumfile ; \
-                 ex. sudo apt install ansible-core)",
+                 {})",
             en: "missing (optional: only required for the `ansible:` section of the Virtumfile; \
-                 e.g. sudo apt install ansible-core)"
+                 {})",
+            crate::host_packages::install_command(crate::host_packages::ANSIBLE)
         ),
     };
     CheckResult {
@@ -138,6 +136,7 @@ fn base_images_check() -> String {
 fn base_images_result(instances: &[Instance], instances_dir: &Path) -> CheckResult {
     let mut checked = 0;
     let mut broken = Vec::new();
+    let mut unreadable = Vec::new();
     for instance in instances
         .iter()
         .filter(|i| i.status != InstanceStatus::Destroyed)
@@ -155,10 +154,19 @@ fn base_images_result(instances: &[Instance], instances_dir: &Path) -> CheckResu
                 );
             }
             Ok(_) => checked += 1,
-            Err(err) => broken.push(format!("{label} : {err}")),
+            Err(err) => unreadable.push(format!("{label} : {err}")),
         }
     }
 
+    // Disque illisible : on ne sait rien de son image de base. Surtout ne pas conseiller de
+    // recréer une VM en bon état.
+    if broken.is_empty() && !unreadable.is_empty() {
+        return CheckResult {
+            name: base_images_check(),
+            ok: false,
+            detail: unreadable.join(&tr!(fr: " ; ", en: "; ")),
+        };
+    }
     if broken.is_empty() {
         return CheckResult {
             name: base_images_check(),
@@ -170,17 +178,19 @@ fn base_images_result(instances: &[Instance], instances_dir: &Path) -> CheckResu
         };
     }
     let broken = broken.join(&crate::tr!(fr: " ; ", en: "; "));
-    CheckResult {
-        name: base_images_check(),
-        ok: false,
-        detail: tr!(
+    let mut detail = vec![tr!(
             fr: "{broken}. Restaurez le fichier d'origine ; ne le re-téléchargez pas avec \
                  `virtum pull` (une image différente rendrait le disque incohérent) — sinon \
                  recréez la VM.",
             en: "{broken}. Restore the original file; do not download it again with \
                  `virtum pull` (a different image would make the disk inconsistent) — otherwise \
                  recreate the VM."
-        ),
+    )];
+    detail.extend(unreadable);
+    CheckResult {
+        name: base_images_check(),
+        ok: false,
+        detail: detail.join(" "),
     }
 }
 
@@ -467,6 +477,29 @@ mod tests {
         let ok = base_images_result(&instances, &dir.join("instances"));
         assert!(ok.ok, "{}", ok.detail);
         assert!(ok.detail.contains("1 disque"));
+
+        // Disque d'une VM en marche, illisible (Debian sans ACL) : dire quoi faire, sans jamais
+        // conseiller de recréer une VM en bon état. Root lit tout : rien à vérifier alors.
+        #[cfg(target_os = "linux")]
+        if crate::fsutil::current_uid() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let disk = instance_dir.join("disk.qcow2");
+            let mode = |m| std::fs::set_permissions(&disk, PermissionsExt::from_mode(m)).unwrap();
+            mode(0o000);
+            let unreadable = base_images_result(&instances, &dir.join("instances"));
+            mode(0o600);
+            assert!(!unreadable.ok);
+            assert!(
+                unreadable.detail.contains("setfacl"),
+                "{}",
+                unreadable.detail
+            );
+            assert!(
+                !unreadable.detail.contains("recréez"),
+                "{}",
+                unreadable.detail
+            );
+        }
 
         std::fs::remove_file(&base).unwrap();
         let broken = base_images_result(&instances, &dir.join("instances"));
