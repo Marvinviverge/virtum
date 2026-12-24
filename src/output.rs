@@ -46,6 +46,67 @@ pub fn sanitize_terminal(text: &str) -> String {
     out
 }
 
+/// [`sanitize_terminal`] qui garde les couleurs de texte simples (`ESC[0;32m`, `ESC[0m`),
+/// pour la sortie d'Ansible. Toute autre séquence reste neutralisée, y compris les
+/// attributs qui cachent du texte (`ESC[8m`, fond, vidéo inverse).
+pub fn sanitize_terminal_keep_colors(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\x1b') {
+        out.push_str(&sanitize_terminal(&rest[..i]));
+        let len = color_sequence_len(&rest[i..]).unwrap_or(1);
+        let sequence = &rest[i..i + len];
+        if len > 1 {
+            out.push_str(sequence);
+        } else {
+            out.push_str(&sanitize_terminal(sequence));
+        }
+        rest = &rest[i + len..];
+    }
+    out.push_str(&sanitize_terminal(rest));
+    out
+}
+
+/// Longueur de la séquence de couleur au début de `text` (`ESC[…m`), si c'en est une permise.
+fn color_sequence_len(text: &str) -> Option<usize> {
+    let body = text.strip_prefix("\x1b[")?;
+    let end = body.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+    if !body[end..].starts_with('m') {
+        return None;
+    }
+    let codes: Vec<u8> = body[..end]
+        .split(';')
+        .map(|c| c.parse().ok())
+        .collect::<Option<_>>()?;
+    let allowed = matches!(codes[..], [38, 5, _])
+        || codes
+            .iter()
+            .all(|c| matches!(c, 0 | 1 | 4 | 22 | 24 | 30..=37 | 39 | 90..=97));
+    allowed.then_some("\x1b[".len() + end + 1)
+}
+
+/// Longueur d'une séquence de couleur commencée mais pas terminée à la fin de `bytes`
+/// (flux lu par morceaux).
+pub(crate) fn incomplete_color_tail(bytes: &[u8]) -> usize {
+    /// `ESC[38;5;255` : au-delà, ce n'est pas une couleur permise.
+    const MAX: usize = 16;
+    let start = bytes.len().saturating_sub(MAX);
+    let Some(i) = bytes[start..].iter().rposition(|&b| b == 0x1b) else {
+        return 0;
+    };
+    let tail = &bytes[start + i + 1..];
+    let partial = match tail.split_first() {
+        None => true,
+        Some((b'[', codes)) => codes.iter().all(|b| b.is_ascii_digit() || *b == b';'),
+        Some(_) => false,
+    };
+    if partial {
+        tail.len() + 1
+    } else {
+        0
+    }
+}
+
 /// `eprintln!` préfixé par la machine en cours (fil courant).
 ///
 /// Forme bilingue : `verr!(fr: "…", en: "…", args…)` (voir [`tr!`](crate::tr)).
