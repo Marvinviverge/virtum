@@ -3,11 +3,10 @@
 //! la validation des adresses sont communs (`crate::lab_network`).
 
 use std::net::Ipv4Addr;
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-use crate::command::{path_arg, run_command};
+use crate::command::{path_arg, run_command, tool};
 use crate::lab_network::{
     conflict_messages, lab_bridge_name, lab_network_name, lab_subnet, DhcpHost, DhcpLease,
     LabSubnet,
@@ -330,7 +329,7 @@ pub fn used_networks(own_net: &str, own_bridge: &str) -> Vec<(String, Ipv4Addr, 
             ));
         }
     }
-    let addrs = Command::new("ip")
+    let addrs = tool("ip")
         .args(["-o", "-4", "addr", "show"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())

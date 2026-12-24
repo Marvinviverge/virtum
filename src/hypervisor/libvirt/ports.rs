@@ -89,7 +89,7 @@ pub fn start_instance_proxies(
 
 /// Version de socat (`socat -V`), ex. `(1, 8)`.
 fn socat_version() -> Option<(u32, u32)> {
-    let output = Command::new("socat").arg("-V").output().ok()?;
+    let output = crate::command::tool("socat").arg("-V").output().ok()?;
     parse_socat_version(&String::from_utf8_lossy(&output.stdout))
 }
 

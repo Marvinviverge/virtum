@@ -295,7 +295,7 @@ fn check_groups() -> CheckResult {
 }
 
 fn user_groups() -> io::Result<Vec<String>> {
-    let output = Command::new("id").arg("-Gn").output()?;
+    let output = crate::command::tool("id").arg("-Gn").output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(tr!(

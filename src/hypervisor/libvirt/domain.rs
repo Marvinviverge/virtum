@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::command::{path_arg, run_command};
+use crate::command::{path_arg, run_command, tool};
 use crate::tr;
 
 /// Réseau NAT libvirt v0.1 (typiquement 192.168.122.0/24).
@@ -18,7 +18,7 @@ pub const LIBVIRT_URI: &str = "qemu:///system";
 
 /// `virsh -c qemu:///system` : seule façon autorisée de lancer virsh dans Virtum.
 pub fn virsh_command() -> std::process::Command {
-    let mut cmd = std::process::Command::new("virsh");
+    let mut cmd = tool("virsh");
     cmd.args(["-c", LIBVIRT_URI]);
     cmd
 }
@@ -876,9 +876,8 @@ pub fn select_best_bridge_ipv4(ips: Vec<String>) -> Option<String> {
 
 /// Cherche une IPv4 voisine (ARP) pour le MAC de la VM (`ip neigh show`).
 pub fn neighbor_ipv4_for_mac(mac: &str) -> Option<String> {
-    use std::process::Command;
     let mac = mac.to_lowercase();
-    let output = Command::new("ip").args(["neigh", "show"]).output().ok()?;
+    let output = tool("ip").args(["neigh", "show"]).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -987,8 +986,7 @@ fn select_best_guest_ipv4(ips: Vec<String>, bridge_lan: bool) -> Option<String> 
 
 /// Préfixe « a.b.c. » de l'IP source de la route par défaut (réseau actif du bureau / partage).
 fn host_lan_prefix() -> Option<String> {
-    use std::process::Command;
-    let output = Command::new("ip")
+    let output = tool("ip")
         .args(["-4", "route", "show", "default"])
         .output()
         .ok()?;
@@ -1161,6 +1159,10 @@ mod tests {
         let cmd = virsh_command();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, ["-c", "qemu:///system"]);
+        // Sortie en anglais, quelle que soit la langue du poste.
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "LC_ALL" && v == Some("C".as_ref())));
 
         fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             let mut files = Vec::new();
