@@ -2,6 +2,27 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [1.5.1] - 2026-12-24
+
+### Sécurité
+
+Correctifs des cinq constats de gravité moyenne d'un nouvel audit de la 1.5.0.
+
+- **`ansible.requirements`** : chaque source est lue comme ansible-galaxy la lit (préfixes `git+`, suffixes `,version` et `#fragment`, noms nus, URL `file://` avec hôte ou encodée) et refusée si elle est dans un partage `rw` ou en contient un. Une source qui a la forme d'un chemin mais reste introuvable est refusée, et les fichiers `include:` sont vérifiés. ansible-galaxy tourne désormais dans le dossier du Virtumfile : un `./ansible.cfg` du dossier courant n'est plus lu.
+- **Copie Ansible** : un lien qui sort du dossier du playbook est copié comme un lien interne, au lieu de rester un lien actif. Un partage `rw` atteint derrière lui, même par un lien imbriqué, est omis.
+- **Stockage dans `~/.virtum`** : le disque et l'ISO cloud-init de chaque VM (qui contient sa clé privée d'hôte) passent en 0660, sans aucun droit pour les autres comptes. Les VM existantes sont corrigées à leur prochain démarrage.
+- **Racine des partages** : groupe et « autres » sont toujours retirés (0700), sans chercher qui appartient au groupe. Cette énumération n'était fiable ni avec un annuaire (AD, LDAP), ni avec `virtum up --parallel`. Une entrée ACL de groupe nommée sur la racine fait refuser le partage.
+- **Journal de virtiofsd** : vidé à chaque démarrage et plafonné à 1 Mio. virtiofsd 1.10 (Ubuntu 24.04) écrit deux lignes par fichier créé dans un partage : un invité pouvait remplir le disque.
+
+Correctifs des constats de faible gravité du même audit.
+
+- **SSH vers les VM** : chaque commande a une échéance côté hôte et une sortie plafonnée (1 Mio et 60 s pour les échanges `tc` de `virtum chaos`, 16 Mio et 120 s par défaut pour `chaos::exec` et `ssh::ssh_exec`, nouvelle `ssh::ssh_exec_limited` pour d'autres limites). Une commande `provision` est arrêtée au bout de 30 minutes. La sonde d'authentification a une entrée nulle : ce que vous tapez pendant l'attente ne part plus vers la VM. `virtum chaos heal` lève les pannes côté hôte de toutes les machines avant de passer par les invités : une VM qui bloque sa session ne retarde plus les autres.
+- **Sortie d'Ansible** : `ansible-playbook` et `ansible-galaxy` écrivent par Virtum, qui retire les caractères de contrôle. Un avertissement de module renvoyé par la VM ne peut plus piloter le terminal (changer le titre, écrire dans le presse-papiers). Les couleurs d'Ansible sont gardées, et les invites (`vars_prompt`, mot de passe `become`) restent interactives.
+- **Redirections de ports** : au plus 64 connexions relayées à la fois par redirection, et 10 s pour joindre la VM. `stop`, `destroy` et `up` arrêtent aussi les relais en cours.
+- **`up` et `apply`** : un volume dont l'accès ou les chemins ont changé, ou une machine passée de `bridge` à `lab` (ou l'inverse), bloque désormais `up` comme `plan`, avant tout effet, au lieu de relancer la VM avec son ancien partage ou son ancienne carte. Une redéfinition (RAM, vCPU, volume ajouté) garde les cartes enregistrées.
+- **Projets sans partage** : le dossier du Virtumfile de chaque machine de lab est enregistré, partages ou non. Un autre lab ne peut plus déclarer un partage `rw` qui le contient. `down`, `apply`, `open`, `close`, `snapshot` et `chaos` refusent un Virtumfile situé dans un partage `rw` actif, comme `up` et `provision`.
+- **Tests** : les dossiers temporaires des tests sont créés en exclusif, en 0700, avec un nom imprévisible.
+
 ## [1.5.0] - 2026-12-20
 
 ### Nouveautés

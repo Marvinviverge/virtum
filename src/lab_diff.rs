@@ -322,9 +322,57 @@ pub fn collect_lab_blocking_errors(
                     en: "Machine '{machine_name}': {msg}"
                 ));
             }
+            if let Some(msg) = network_attachment_change(lab, machine_name, &inst.id) {
+                errors.push(tr!(
+                    fr: "Machine '{machine_name}' : {msg}",
+                    en: "Machine '{machine_name}': {msg}"
+                ));
+            }
         }
     }
     errors
+}
+
+/// Cartes réseau voulues par le Virtumfile face à celles de la définition enregistrée
+/// (sans sonder /sys) : `(carte lab, carte LAN)`.
+fn desired_attachment(lab: &Virtumfile, machine_name: &str) -> (bool, bool) {
+    let mode = virtumfile::effective_network_mode(lab, machine_name);
+    let lan = mode == virtumfile::NetworkMode::Bridge;
+    let lab_nic =
+        mode == virtumfile::NetworkMode::Lab || (lan && virtumfile::lab_has_bridge_lab_mix(lab));
+    (lab_nic, lan)
+}
+
+/// Changement de rattachement réseau d'une machine déployée (retrait ou ajout de la carte
+/// LAN, de la carte lab, autre interface hôte) : il n'est appliqué ni par `apply` ni par
+/// `up`, qui relanceraient la VM avec ses anciennes cartes. Bloquant, comme un changement
+/// d'OS : `destroy` puis `up`.
+fn network_attachment_change(lab: &Virtumfile, machine_name: &str, vm_id: &str) -> Option<String> {
+    let paths = crate::config::VirtumPaths::resolve().ok()?;
+    let dir = crate::vm::instance_dir_for(&paths, vm_id).ok()?;
+    let (stored_net, stored_bridge) = crate::hypervisor::current().stored_networks(&dir).ok()??;
+    let (want_lab, want_lan) = desired_attachment(lab, machine_name);
+    let explicit = virtumfile::effective_bridge_interface(lab, machine_name);
+    let iface_changed = match (explicit, stored_bridge.as_deref()) {
+        (Some(want), Some(have)) => want != have,
+        _ => false,
+    };
+    if stored_net.is_some() == want_lab && stored_bridge.is_some() == want_lan && !iface_changed {
+        return None;
+    }
+    let label = |lab_nic: bool, lan: Option<&str>| match (lab_nic, lan) {
+        (true, Some(i)) => format!("lab + LAN ({i})"),
+        (true, None) => "lab".to_string(),
+        (false, Some(i)) => format!("LAN ({i})"),
+        (false, None) => "-".to_string(),
+    };
+    let have = label(stored_net.is_some(), stored_bridge.as_deref());
+    let want_iface = explicit.unwrap_or("auto");
+    let want = label(want_lab, want_lan.then_some(want_iface));
+    Some(tr!(
+        fr: "cartes réseau modifiées ({have} → {want}). Utilisez virtum destroy puis virtum up.",
+        en: "network cards changed ({have} → {want}). Use virtum destroy then virtum up."
+    ))
 }
 
 /// Avertissements mounts retirés du Virtumfile mais encore actifs en metadata.
@@ -543,6 +591,7 @@ pub async fn apply_lab(
     yes_lan: bool,
 ) -> Result<()> {
     let virtumfile_path = virtumfile::resolve_virtumfile_path(file)?;
+    crate::mounts::ensure_virtumfile_outside_writable_shares(&virtumfile_path)?;
     let lab = virtumfile::load(&virtumfile_path)?;
     let diff = build_lab_diff(virtumfile_path.clone(), lab.clone()).await?;
 
@@ -878,8 +927,7 @@ async fn apply_machine(
             MachineChange::PortBind { .. } | MachineChange::PortForwards { .. } => {}
             MachineChange::MountsAdd { volumes } => {
                 mounts_added_ssh =
-                    apply_mounts_add(paths, lab, lab_net, spec, md, volumes, virtumfile_path)
-                        .await?;
+                    apply_mounts_add(paths, spec, md, volumes, virtumfile_path).await?;
             }
             MachineChange::SshPort { .. } | MachineChange::Restart { .. } => {}
             MachineChange::StaticIp { to, .. } => {
@@ -900,7 +948,6 @@ async fn apply_machine(
         .iter()
         .any(|c| matches!(c, MachineChange::Memory { .. } | MachineChange::Cpu { .. }));
     if needs_redefine {
-        let net_cfg = virtumfile::resolve_machine_network(lab, &md.machine_name, lab_net)?;
         hypervisor::current().set_resources(
             &instance_dir,
             vm_id,
@@ -908,10 +955,9 @@ async fn apply_machine(
                 ram_mb: spec.ram,
                 vcpus: spec.cpu,
             },
-            NetworkArgs {
-                network: net_cfg.libvirt_network.as_deref(),
-                bridge_interface: net_cfg.bridge_host_interface.as_deref(),
-            },
+            // Cartes de la définition enregistrée : un changement de rattachement réseau est
+            // bloquant (destroy + up), une redéfinition ne doit jamais en faire un en douce.
+            NetworkArgs::default(),
         )?;
         eprintln!(
             "{}",
@@ -1120,8 +1166,6 @@ fn apply_static_ip(
 
 async fn apply_mounts_add(
     paths: &VirtumPaths,
-    lab: &Virtumfile,
-    lab_net: Option<&str>,
     spec: &MachineSpec,
     md: &MachineDiff,
     additions: &[MountSpec],
@@ -1187,7 +1231,6 @@ async fn apply_mounts_add(
     mounts::ensure_not_nested_across_instances(paths, &new, &vf_dir).await?;
     hypervisor::current().prepare_shares(&instance_dir, &mut state)?;
 
-    let net_cfg = virtumfile::resolve_machine_network(lab, &md.machine_name, lab_net)?;
     hypervisor::current().set_resources(
         &instance_dir,
         vm_id,
@@ -1195,10 +1238,7 @@ async fn apply_mounts_add(
             ram_mb: spec.ram,
             vcpus: spec.cpu,
         },
-        NetworkArgs {
-            network: net_cfg.libvirt_network.as_deref(),
-            bridge_interface: net_cfg.bridge_host_interface.as_deref(),
-        },
+        NetworkArgs::default(),
     )?;
     eprintln!(
         "{}",
@@ -1272,7 +1312,7 @@ mod tests {
                 "user":"virtum","hostname":"lab-app","created_at":"2026-11-12T09:00:00Z"}"#,
         )
         .unwrap();
-        let dir = std::env::temp_dir().join(format!("virtum-diff-ip-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("diff-ip");
         let diff = diff_machine(&lab, "app", &lab.machines["app"], &instance, &dir).unwrap();
         let wanted = format!("192.168.{octet}.10");
         assert_eq!(
@@ -1333,7 +1373,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["vm-cache", "vm-db"]);
 
-        let dir = std::env::temp_dir().join(format!("virtum-removals-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("removals");
         let removals = collect_removals(&lab, &metadata, &dir);
         assert_eq!(
             removals,
@@ -1365,7 +1405,7 @@ mod tests {
                 "user":"virtum","hostname":"app","created_at":"2026-10-29T09:00:00Z"}"#,
         )
         .unwrap();
-        let dir = std::env::temp_dir().join(format!("virtum-diff-ssh-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("diff-ssh");
         let diff = diff_machine(&lab, "app", &lab.machines["app"], &instance, &dir).unwrap();
         assert_eq!(
             diff.changes,
@@ -1443,7 +1483,7 @@ mod tests {
             static_ip: None,
             created_at: "2020-01-01T00:00:00Z".into(),
         };
-        let dir = std::env::temp_dir().join(format!("virtum-diff-bind-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("diff-bind");
         let _ = std::fs::create_dir_all(&dir);
         let diff = diff_machine(&lab, "db", &lab.machines["db"], &instance, &dir).unwrap();
         assert!(
@@ -1533,6 +1573,77 @@ mod tests {
         assert!(!cpu_changed(&diff));
     }
 
+    /// Audit run-5 : une machine déployée en `bridge` (carte LAN) que le Virtumfile repasse
+    /// en `lab` est un changement bloquant (plan, apply et up), jamais « aucun changement ».
+    /// Un accès de volume modifié (rw → ro) l'est aussi, pour `up` comme pour `plan`.
+    #[test]
+    fn network_attachment_and_mount_access_changes_block() {
+        use crate::hypervisor::fake::FakeHypervisor;
+        use crate::hypervisor::{Hypervisor, Nic, VmSpec};
+        let state = crate::test_env::isolated_virtum_state();
+        let hv = FakeHypervisor::install();
+        let dir = state.root().join("instances").join("vm-net");
+        let spec = |nics: Vec<Nic>| VmSpec {
+            vm_id: "vm-net".into(),
+            ram_mb: 2048,
+            vcpus: 2,
+            disk: dir.join("disk.qcow2"),
+            seed: dir.join("cloud-init.iso"),
+            nics,
+            mac: None,
+            shares: Vec::new(),
+        };
+        let instance: Instance = serde_json::from_str(
+            r#"{"id":"vm-net","name":"web","os":"debian-12","status":"stopped","user":"virtum",
+                "hostname":"web","lab_name":"lab","machine_name":"web",
+                "created_at":"2026-12-20T09:00:00Z",
+                "mounts":[{"name":"out","host":"./out","guest":"~/out","rw":true}]}"#,
+        )
+        .unwrap();
+        let metadata = metadata::Metadata {
+            instances: vec![instance],
+        };
+        let vf = state.root().join("Virtumfile");
+        let lab_mode = crate::virtumfile::load_from_str(
+            "name: lab\nmachines:\n  web:\n    os: debian-12\n    mounts:\n      - name: out\n        host: ./out\n        guest: ~/out\n        rw: true\n",
+        )
+        .unwrap();
+
+        // Définition enregistrée : carte LAN seule (mode bridge).
+        hv.write_definition(
+            &dir,
+            &spec(vec![Nic::Bridge {
+                host_interface: "eth0".into(),
+            }]),
+        )
+        .unwrap();
+        let errors = collect_lab_blocking_errors(&lab_mode, &vf, &metadata);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("LAN (eth0)") && e.contains("destroy")),
+            "{errors:?}"
+        );
+
+        // Carte lab enregistrée, Virtumfile en lab : rien à signaler.
+        hv.write_definition(
+            &dir,
+            &spec(vec![Nic::Network {
+                name: "virtum-lab-lab".into(),
+            }]),
+        )
+        .unwrap();
+        assert!(collect_lab_blocking_errors(&lab_mode, &vf, &metadata).is_empty());
+
+        // Même réseau, volume `out` passé en lecture seule : bloquant.
+        let ro = crate::virtumfile::load_from_str(
+            "name: lab\nmachines:\n  web:\n    os: debian-12\n    mounts:\n      - name: out\n        host: ./out\n        guest: ~/out\n",
+        )
+        .unwrap();
+        let errors = collect_lab_blocking_errors(&ro, &vf, &metadata);
+        assert!(errors.iter().any(|e| e.contains("out")), "{errors:?}");
+    }
+
     #[test]
     fn bind_drift_detected_when_ports_present() {
         let lab = Virtumfile {
@@ -1589,7 +1700,7 @@ mod tests {
             static_ip: None,
             created_at: "2020-01-01T00:00:00Z".into(),
         };
-        let dir = std::env::temp_dir().join(format!("virtum-diff-bind2-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("diff-bind2");
         let _ = std::fs::create_dir_all(&dir);
         let diff = diff_machine(&lab, "web", &lab.machines["web"], &instance, &dir).unwrap();
         assert!(

@@ -22,6 +22,7 @@ pub struct LabFirewallState {
 
 pub fn open(file: Option<PathBuf>) -> Result<()> {
     let virtumfile_path = virtumfile::resolve_virtumfile_path(file)?;
+    crate::mounts::ensure_virtumfile_outside_writable_shares(&virtumfile_path)?;
     let lab = virtumfile::load(&virtumfile_path)?;
     let rules = virtumfile::collect_lan_firewall_rules(&lab)?;
 
@@ -75,6 +76,7 @@ pub fn open(file: Option<PathBuf>) -> Result<()> {
 
 pub fn close(file: Option<PathBuf>) -> Result<()> {
     let virtumfile_path = virtumfile::resolve_virtumfile_path(file)?;
+    crate::mounts::ensure_virtumfile_outside_writable_shares(&virtumfile_path)?;
     let lab = virtumfile::load(&virtumfile_path)?;
     let paths = config::ensure_layout_blocking()?;
 

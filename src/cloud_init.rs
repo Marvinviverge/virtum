@@ -290,8 +290,7 @@ mod tests {
 
     #[test]
     fn user_data_sets_the_guest_ids_when_given() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-uid-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-uid");
         fs::create_dir_all(&dir).unwrap();
         let key = "ssh-ed25519 AAAAUser";
         let with = GuestUser {
@@ -336,8 +335,7 @@ mod tests {
 
     #[test]
     fn user_data_contains_public_key() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-test");
         fs::create_dir_all(&dir).unwrap();
 
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey virtum";
@@ -387,8 +385,7 @@ mod tests {
 
     #[test]
     fn user_data_grow_root_has_no_runcmd() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-grow-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-grow");
         fs::create_dir_all(&dir).unwrap();
 
         write_user_data(
@@ -416,8 +413,7 @@ mod tests {
 
     #[test]
     fn meta_data_contains_instance_id() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-meta-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-meta");
         fs::create_dir_all(&dir).unwrap();
 
         write_meta_data(&dir, "vm-abc123", "vm-abc123").unwrap();
@@ -430,8 +426,7 @@ mod tests {
 
     #[test]
     fn user_data_includes_mount_runcmd() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-mount-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-mount");
         fs::create_dir_all(&dir).unwrap();
         let mounts = vec![crate::mounts::ResolvedMount {
             name: "app".into(),
@@ -490,8 +485,7 @@ mod tests {
 
     #[test]
     fn user_data_imposes_pinned_host_key() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-hostkey-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-hostkey");
         fs::create_dir_all(&dir).unwrap();
         let key = GuestHostKey {
             private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n-----END OPENSSH PRIVATE KEY-----\n".into(),

@@ -16,6 +16,11 @@ pub const KVM_GROUP: &str = "kvm";
 const LIBVIRT_QEMU_USER: &str = "libvirt-qemu";
 /// Image de base partagée : lisible par tous, modifiable par personne.
 const BASE_IMAGE_MODE: u32 = 0o444;
+/// Disque et ISO cloud-init d'une VM : propriétaire et groupe `libvirt`, rien pour les
+/// « autres ». L'ISO contient la clé privée d'hôte de l'invité et le disque ses données ;
+/// QEMU y accède par l'ACL `libvirt-qemu` ou par la réattribution dynamique de libvirt
+/// (`dynamic_ownership`), jamais par les bits « autres ».
+const DATA_FILE_MODE: u32 = 0o660;
 
 /// Prépare arborescence + disques avant `virsh start` (réseau `default`, QEMU système).
 pub fn prepare_storage_for_system_qemu(
@@ -170,12 +175,12 @@ fn prepare_data_file_for_qemu(path: &Path) -> Result<()> {
             fr: "Le fichier {} appartient à uid {} (souvent libvirt-qemu après un run libvirt). \
              Repassez-le sous votre utilisateur :\n\
                sudo chown \"$USER:{LIBVIRT_GROUP}\" {}\n\
-               chmod 664 {}\n\
+               chmod 660 {}\n\
              Ou migrez vers /var/lib/virtum : sudo ./scripts/setup-var-lib.sh",
             en: "The file {} belongs to uid {} (often libvirt-qemu after a libvirt run). \
              Give it back to your user:\n\
                sudo chown \"$USER:{LIBVIRT_GROUP}\" {}\n\
-               chmod 664 {}\n\
+               chmod 660 {}\n\
              Or migrate to /var/lib/virtum: sudo ./scripts/setup-var-lib.sh",
             path.display(),
             meta.uid(),
@@ -210,13 +215,7 @@ fn set_group_access(path: &Path, group: &str, is_dir: bool, is_socket: bool) -> 
 
     // Rien à changer : ne pas toucher au fichier (un chgrp/chmod modifie le ctime, utilisé
     // pour savoir si une image de base doit être revérifiée).
-    let mode = if is_dir {
-        0o1775
-    } else if is_socket {
-        0o660
-    } else {
-        0o664
-    };
+    let mode = group_access_mode(is_dir, is_socket);
     let current_mode = meta.permissions().mode() & 0o7777;
     // Une image de base déjà en lecture seule (0444) le reste.
     let mode_ok =
@@ -248,6 +247,19 @@ fn set_group_access(path: &Path, group: &str, is_dir: bool, is_socket: bool) -> 
         )
     })?;
     Ok(())
+}
+
+/// Mode visé par [`set_group_access`]. Les répertoires partagés (racine, images, instances)
+/// gardent la traversée pour tous ; un fichier ou un socket n'est jamais ouvert aux
+/// « autres ».
+fn group_access_mode(is_dir: bool, is_socket: bool) -> u32 {
+    if is_dir {
+        0o1775
+    } else if is_socket {
+        0o660
+    } else {
+        DATA_FILE_MODE
+    }
 }
 
 /// Gid d'un groupe système (`getgrnam`).
@@ -520,8 +532,7 @@ mod tests {
 
     #[test]
     fn base_image_becomes_read_only() {
-        let dir = std::env::temp_dir().join(format!("virtum-ro-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ro-test");
         fs::create_dir_all(&dir).unwrap();
         let image = dir.join("base.qcow2");
         fs::write(&image, b"qcow2").unwrap();
@@ -534,5 +545,14 @@ mod tests {
         set_base_image_read_only(&image).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Audit : le disque et l'ISO cloud-init (clé privée d'hôte de l'invité) ne sont jamais
+    /// lisibles par les « autres », en stockage home comme en /var/lib.
+    #[test]
+    fn data_files_and_sockets_get_no_other_bits() {
+        assert_eq!(group_access_mode(false, false) & 0o007, 0);
+        assert_eq!(group_access_mode(false, true) & 0o007, 0);
+        assert_eq!(group_access_mode(false, false), 0o660);
     }
 }

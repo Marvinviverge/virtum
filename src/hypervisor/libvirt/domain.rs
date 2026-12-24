@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn write_domain_xml_keeps_the_machine_type_of_an_existing_vm() {
-        let dir = std::env::temp_dir().join(format!("virtum-machine-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("machine");
         std::fs::create_dir_all(&dir).unwrap();
         let disk = dir.join("disk.qcow2");
         let iso = dir.join("cloud-init.iso");
@@ -1365,8 +1365,9 @@ mod tests {
 
     #[test]
     fn generate_xml_embeds_mac() {
-        let disk = std::env::temp_dir().join("virtum-xml-mac-disk.qcow2");
-        let iso = std::env::temp_dir().join("virtum-xml-mac.iso");
+        let tmp = crate::test_env::private_temp_dir("xml-mac");
+        let disk = tmp.join("disk.qcow2");
+        let iso = tmp.join("seed.iso");
         std::fs::write(&disk, b"").unwrap();
         std::fs::write(&iso, b"").unwrap();
         let spec = DomainSpec {
@@ -1400,8 +1401,9 @@ mod tests {
 
     #[test]
     fn generate_xml_contains_paths_and_headless_graphics() {
-        let disk = std::env::temp_dir().join("virtum-xml-disk.qcow2");
-        let iso = std::env::temp_dir().join("virtum-xml.iso");
+        let tmp = crate::test_env::private_temp_dir("xml");
+        let disk = tmp.join("disk.qcow2");
+        let iso = tmp.join("seed.iso");
         std::fs::write(&disk, b"").unwrap();
         std::fs::write(&iso, b"").unwrap();
 
@@ -1434,7 +1436,7 @@ mod tests {
 
     #[test]
     fn generate_xml_dual_nic_lab_and_bridge() {
-        let dir = std::env::temp_dir().join(format!("virtum-dual-nic-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("dual-nic");
         std::fs::create_dir_all(&dir).unwrap();
         let disk = dir.join("disk.qcow2");
         let iso = dir.join("cloud-init.iso");
@@ -1465,8 +1467,9 @@ mod tests {
 
     #[test]
     fn generate_xml_macvtap_bridge() {
-        let disk = std::env::temp_dir().join("virtum-xml-br-disk.qcow2");
-        let iso = std::env::temp_dir().join("virtum-xml-br.iso");
+        let tmp = crate::test_env::private_temp_dir("xml-br");
+        let disk = tmp.join("disk.qcow2");
+        let iso = tmp.join("seed.iso");
         std::fs::write(&disk, b"").unwrap();
         std::fs::write(&iso, b"").unwrap();
 
@@ -1502,7 +1505,7 @@ mod tests {
 
     #[test]
     fn generate_xml_virtiofs_includes_shared_memory_backing() {
-        let dir = std::env::temp_dir().join(format!("virtum-fs-xml-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("fs-xml");
         std::fs::create_dir_all(&dir).unwrap();
         let disk = dir.join("disk.qcow2");
         let iso = dir.join("cloud-init.iso");

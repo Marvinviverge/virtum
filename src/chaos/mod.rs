@@ -580,8 +580,9 @@ pub async fn lift(applied: &[Applied]) -> Result<HealReport> {
 /// et renvoie sa sortie quel que soit son code de sortie. Chaque élément de `argv` est
 /// passé tel quel, sans interprétation par le shell de l'invité.
 ///
-/// Erreur si la VM n'a pas d'adresse ou si SSH échoue (VM injoignable, clé d'hôte
-/// différente) ; un code de sortie non nul n'est pas une erreur.
+/// Erreur si la VM n'a pas d'adresse, si SSH échoue (VM injoignable, clé d'hôte
+/// différente) ou si la commande dépasse les limites de [`ssh::ExecLimits::default`]
+/// (120 s, 16 Mio par flux) ; un code de sortie non nul n'est pas une erreur.
 pub async fn exec(target: &Target, argv: &[&str], stdin: Option<&[u8]>) -> Result<ssh::ExecOutput> {
     if argv.is_empty() {
         bail!(tr!(fr: "Commande vide.", en: "Empty command."));
@@ -596,7 +597,7 @@ pub async fn exec(target: &Target, argv: &[&str], stdin: Option<&[u8]>) -> Resul
         )
     })?;
     let access = guest::GuestAccess::new(&paths.keys, &target.instance_dir, instance)?;
-    access.exec(&ssh::quote_argv(argv), stdin)
+    access.exec_with(&ssh::quote_argv(argv), stdin, ssh::ExecLimits::default())
 }
 
 fn partition_peers(targets: &[Target], me: &Target) -> Vec<String> {
@@ -916,11 +917,36 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
     let mut report = HealReport::default();
     let metadata = metadata::load_metadata(&paths.metadata).await?;
     let work = with_partition_peers(&paths, &metadata, scope_targets(&paths, scope).await?)?;
+    // Deux passes : d'abord les pannes levées par l'hôte seul (gel, coupure, débit, disque)
+    // sur toutes les machines, puis celles qui passent par l'invité. Un invité qui bloque sa
+    // session SSH ne retarde ainsi la reprise d'aucune autre machine.
+    for host_pass in [true, false] {
+        heal_pass(&paths, &metadata, &work, host_pass, &mut report).await?;
+    }
+    Ok(report)
+}
+
+/// Pannes levées sans passer par l'invité, avant toute synchronisation `tc`.
+fn healed_by_host_alone(fault: &Fault) -> bool {
+    matches!(
+        fault,
+        Fault::Freeze | Fault::Disconnect | Fault::Bandwidth { .. } | Fault::SlowDisk { .. }
+    )
+}
+
+async fn heal_pass(
+    paths: &VirtumPaths,
+    metadata: &Metadata,
+    work: &[(Target, Option<Vec<u32>>)],
+    host_pass: bool,
+    report: &mut HealReport,
+) -> Result<()> {
     for (target, only) in work {
         let all = match state::load(&target.instance_dir) {
             Ok(s) => s.faults,
+            Err(_) if !host_pass => continue,
             Err(_) => {
-                match reset_instance(&paths, &metadata, &target) {
+                match reset_instance(paths, metadata, target) {
                     Ok(()) => report.reset.push(Reset {
                         label: target.label.clone(),
                     }),
@@ -936,6 +962,7 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
             .filter(|f| only.as_ref().is_none_or(|ids| ids.contains(&f.id)))
             .cloned()
             .collect();
+        faults.retain(|f| healed_by_host_alone(&f.fault) == host_pass);
         faults.sort_by_key(|f| heal_order(&f.fault));
         let mut guest_done = false;
         for f in &faults {
@@ -958,7 +985,7 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
                     .map(|r| r.fault)
                     .collect();
                 let remaining: Vec<&Fault> = remaining_owned.iter().collect();
-                match sync_guest(&paths, &metadata, &target, &remaining) {
+                match sync_guest(paths, metadata, target, &remaining) {
                     Ok(()) => {
                         for l in lifted {
                             state::update(&paths.metadata, &target.instance_dir, |s| {
@@ -1000,7 +1027,7 @@ pub async fn heal(scope: &Scope) -> Result<HealReport> {
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Avant l'arrêt d'une VM : la reprend si Virtum l'a gelée (un arrêt propre en a besoin),

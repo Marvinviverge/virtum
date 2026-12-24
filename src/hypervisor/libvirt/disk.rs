@@ -315,8 +315,7 @@ mod tests {
 
     #[test]
     fn create_cow_disk_requires_parent_directory() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("disk-test");
         let base = dir.join("base.qcow2");
         let disk = dir.join("missing-parent").join("disk.qcow2");
         let err = create_cow_disk(&base, &disk, None).unwrap_err();
@@ -326,8 +325,7 @@ mod tests {
 
     #[test]
     fn create_cow_disk_with_qemu_img() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-cow-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("disk-cow");
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("base.qcow2");
         let disk = dir.join("disk.qcow2");
@@ -354,8 +352,7 @@ mod tests {
 
     #[test]
     fn backing_file_readable_after_base_removed() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-backing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("disk-backing");
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("base.qcow2");
         let disk = dir.join("disk.qcow2");
@@ -373,8 +370,7 @@ mod tests {
 
     #[test]
     fn create_cow_disk_with_explicit_size() {
-        let dir = std::env::temp_dir().join(format!("virtum-disk-sized-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("disk-sized");
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("base.qcow2");
         let disk = dir.join("disk.qcow2");
@@ -414,8 +410,7 @@ mod tests {
 
     #[test]
     fn disk_snapshot_create_list_delete_with_qemu_img() {
-        let dir = std::env::temp_dir().join(format!("virtum-snap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("snap");
         std::fs::create_dir_all(&dir).unwrap();
         let disk = dir.join("disk.qcow2");
         run_command(
@@ -461,8 +456,7 @@ mod tests {
 
     #[test]
     fn build_cloud_init_iso_requires_cloud_localds() {
-        let dir = std::env::temp_dir().join(format!("virtum-ci-iso-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("ci-iso");
         fs::create_dir_all(&dir).unwrap();
 
         write_user_data(

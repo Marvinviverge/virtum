@@ -15,6 +15,8 @@ use crate::virtumfile::{MountSpec, Virtumfile};
 pub const VIRTUM_GUEST_HOME: &str = "/home/virtum";
 
 pub(crate) const MOUNTS_STATE_FILE: &str = "mounts-state.json";
+/// Dossier du Virtumfile d'une instance de lab (une ligne), partages ou non.
+pub(crate) const PROJECT_DIR_FILE: &str = "project-dir";
 
 /// Mount résolu (chemins absolus hôte + invité).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,10 +440,9 @@ pub fn socket_path_for(instance_dir: &Path, name: &str) -> PathBuf {
 /// propriétaire n'est filtré ni par virtiofsd ni par le noyau ; `--killpriv-v2` n'efface ces
 /// bits qu'à l'écriture). Les partages imbriqués étant refusés, la racine est le seul chemin
 /// d'accès ; elle ne doit être traversable par personne d'autre :
-/// - entrée ACL nommée donnant `x` à un autre compte ou groupe : partage refusé (choix
+/// - entrée ACL nommée donnant `x` à un autre compte ou à un groupe : partage refusé (choix
 ///   délibéré de l'utilisateur, on ne l'efface pas) ;
-/// - accès « autres » : retiré ;
-/// - accès groupe : retiré si le groupe du dossier contient un autre compte.
+/// - accès groupe et « autres » : toujours retirés (mode 0700 au plus).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -471,11 +472,10 @@ pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
     }
 
     let mode = meta.permissions().mode() & 0o7777;
-    let shared_group = crate::share_access::group_has_other_members(meta.gid(), uid);
-    let mut remove = 0o007;
-    if shared_group {
-        remove |= 0o070;
-    }
+    // Seul l'utilisateur courant a besoin de la racine (virtiofsd tourne sous son compte).
+    // On retire toujours groupe et « autres » : décider selon les membres du groupe
+    // demanderait une énumération NSS qui n'est ni fiable ni sûre entre threads.
+    let remove = 0o077;
     if mode & remove == 0 {
         return Ok(());
     }
@@ -499,16 +499,13 @@ pub(crate) fn restrict_share_root(name: &str, shared: &Path) -> Result<()> {
             shared.display()
         )
     })?;
-    let who = if shared_group {
-        tr!(fr: "« autres » et groupe partagé", en: "'other' and shared group")
-    } else {
-        tr!(fr: "« autres »", en: "'other'")
-    };
     crate::verr!(
-        fr: "Volume '{name}' : accès {who} retiré sur {} ({mode:o} → {new_mode:o}), pour qu'aucun \
-         autre compte local n'atteigne les fichiers déposés par l'invité.",
-        en: "Volume '{name}': {who} access removed on {} ({mode:o} → {new_mode:o}), so that no \
-         other local account can reach the files dropped by the guest.",
+        fr: "Volume '{name}' : accès du groupe et des « autres » retiré sur {} \
+         ({mode:o} → {new_mode:o}), pour qu'aucun autre compte local n'atteigne les fichiers \
+         déposés par l'invité.",
+        en: "Volume '{name}': group and 'other' access removed on {} \
+         ({mode:o} → {new_mode:o}), so that no other local account can reach the files \
+         dropped by the guest.",
         shared.display()
     );
     Ok(())
@@ -620,6 +617,40 @@ pub(crate) fn save_mounts_state(instance_dir: &Path, mounts: &[ResolvedMount]) -
     crate::fsutil::write_atomic(&path, format!("{content}\n").as_bytes(), 0o644)
 }
 
+/// Enregistre le dossier du Virtumfile d'une instance de lab.
+pub(crate) fn save_project_dir(instance_dir: &Path, project: &Path) -> Result<()> {
+    let text = project.to_str().with_context(|| {
+        tr!(
+            fr: "Chemin non UTF-8 : {}",
+            en: "Non-UTF-8 path: {}",
+            project.display()
+        )
+    })?;
+    crate::fsutil::write_atomic(
+        &instance_dir.join(PROJECT_DIR_FILE),
+        format!("{text}\n").as_bytes(),
+        0o644,
+    )
+}
+
+/// Dossiers de Virtumfile connus d'une instance : celui enregistré à la création, puis ceux
+/// de ses partages (état antérieur à l'enregistrement).
+fn project_dirs_of(instance_dir: &Path, mounts: &[ResolvedMount]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(text)) = crate::fsutil::read_owned(&instance_dir.join(PROJECT_DIR_FILE)) {
+        let line = text.trim_end_matches('\n');
+        if Path::new(line).is_absolute() {
+            dirs.push(PathBuf::from(line));
+        }
+    }
+    for d in mounts.iter().filter_map(|m| m.virtumfile_dir.clone()) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
 /// Répertoires hôte des mounts d'une instance et racine autorisée pour `--purge`
 /// (répertoire du Virtumfile enregistré à la création).
 pub fn purge_targets_from_instance(instance_dir: &Path) -> Result<(Vec<PathBuf>, PathBuf)> {
@@ -666,13 +697,29 @@ pub async fn ensure_not_nested_across_instances(
         if !dir.is_dir() {
             continue;
         }
-        for m in load_mounts_state(&dir)? {
-            let label = format!(
-                "{}/{}",
-                inst.machine_name.as_deref().unwrap_or(&inst.id),
-                m.name
-            );
+        let active = load_mounts_state(&dir)?;
+        let machine = inst.machine_name.as_deref().unwrap_or(&inst.id);
+        // Projet d'une autre instance (avec ou sans partage) : aucun nouveau partage
+        // inscriptible ne doit le contenir, l'invité pourrait réécrire son Virtumfile,
+        // son playbook ou ses fichiers de configuration.
+        for other_vf in project_dirs_of(&dir, &active) {
             for (new_label, path, rw) in new {
+                if *rw && other_vf.starts_with(path) {
+                    bail!(tr!(
+                        fr: "Mount '{new_label}' ({}) est inscriptible et \
+                         contient le projet \
+                         d'une autre instance ({machine}, {}) : refus.",
+                        en: "Mount '{new_label}' ({}) is writable and contains the project \
+                         of another instance ({machine}, {}): refused.",
+                        path.display(),
+                        other_vf.display()
+                    ));
+                }
+            }
+        }
+        for m in active {
+            let label = format!("{machine}/{}", m.name);
+            for (new_label, path, _) in new {
                 if *path != m.host_abs
                     && (path.starts_with(&m.host_abs) || m.host_abs.starts_with(path))
                 {
@@ -690,32 +737,50 @@ pub async fn ensure_not_nested_across_instances(
                         m.host_abs.display()
                     ));
                 }
-                if *rw {
-                    if let Some(other_vf) = &m.virtumfile_dir {
-                        if other_vf.starts_with(path) {
-                            bail!(tr!(
-                                fr: "Mount '{new_label}' ({}) est inscriptible et \
-                                 contient le projet \
-                                 d'une autre instance ({}) : refus.",
-                                en: "Mount '{new_label}' ({}) is writable and contains the project \
-                                 of another instance ({}): refused.",
-                                path.display(),
-                                other_vf.display()
-                            ));
-                        }
-                    }
-                }
             }
             if !m.read_only && vf.starts_with(&m.host_abs) {
-                bail!(tr!(
-                    fr: "Le Virtumfile ({}) est dans le partage inscriptible \
-                     actif '{label}' ({}) : \
-                     un invité pourrait le modifier. Déplacez le projet hors de ce partage.",
-                    en: "The Virtumfile ({}) is inside the active writable share '{label}' ({}): \
-                     a guest could modify it. Move the project out of this share.",
-                    vf.display(),
-                    m.host_abs.display()
-                ));
+                bail!(virtumfile_in_share_message(&vf, &label, &m.host_abs));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn virtumfile_in_share_message(vf: &Path, label: &str, share: &Path) -> String {
+    tr!(
+        fr: "Le Virtumfile ({}) est dans le partage inscriptible \
+         actif '{label}' ({}) : \
+         un invité pourrait le modifier. Déplacez le projet hors de ce partage.",
+        en: "The Virtumfile ({}) is inside the active writable share '{label}' ({}): \
+         a guest could modify it. Move the project out of this share.",
+        vf.display(),
+        share.display()
+    )
+}
+
+/// Refuse un Virtumfile situé dans un partage inscriptible actif (de n'importe quelle
+/// instance) : un invité aurait pu le réécrire, et la commande agirait sur l'hôte d'après
+/// lui (arrêt, application, ouverture de ports, instantanés, pannes). Appelé par toute
+/// commande qui charge un Virtumfile pour agir sur l'hôte. `virtumfile_path` : le fichier.
+pub fn ensure_virtumfile_outside_writable_shares(virtumfile_path: &Path) -> Result<()> {
+    let paths = crate::config::VirtumPaths::resolve()?;
+    let Some(content) = crate::fsutil::read_owned(&paths.metadata)? else {
+        return Ok(());
+    };
+    let metadata: crate::metadata::Metadata = serde_json::from_str(&content)
+        .with_context(|| tr!(fr: "{} invalide", en: "{} is invalid", paths.metadata.display()))?;
+    let dir = crate::virtumfile::virtumfile_dir(virtumfile_path);
+    let vf = dir.canonicalize().unwrap_or(dir);
+    for inst in &metadata.instances {
+        let inst_dir = crate::vm::instance_dir_for(&paths, &inst.id)?;
+        if !inst_dir.is_dir() {
+            continue;
+        }
+        let machine = inst.machine_name.as_deref().unwrap_or(&inst.id);
+        for m in load_mounts_state(&inst_dir)? {
+            if !m.read_only && vf.starts_with(&m.host_abs) {
+                let label = format!("{machine}/{}", m.name);
+                bail!(virtumfile_in_share_message(&vf, &label, &m.host_abs));
             }
         }
     }
@@ -1064,7 +1129,7 @@ mod tests {
 
     #[test]
     fn resolve_host_rejects_parent_dir() {
-        let dir = std::env::temp_dir().join(format!("virtum-mount-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("mount");
         fs::create_dir_all(&dir).unwrap();
         let sub = dir.join("proj");
         fs::create_dir_all(&sub).unwrap();
@@ -1075,8 +1140,7 @@ mod tests {
 
     #[test]
     fn resolve_host_creates_missing_dir() {
-        let dir = std::env::temp_dir().join(format!("virtum-mount-create-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("mount-create");
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("auto-created");
         assert!(!missing.exists());
@@ -1157,6 +1221,64 @@ mod tests {
         .is_ok());
     }
 
+    /// Audit run-5 : le projet d'une instance de lab sans partage est enregistré, et aucun
+    /// nouveau partage inscriptible ne peut le contenir ; un Virtumfile placé dans un partage
+    /// inscriptible actif est refusé par les commandes qui agissent d'après lui (down, apply,
+    /// open/close, snapshot, chaos).
+    #[tokio::test]
+    async fn projects_without_shares_are_protected_and_shared_virtumfiles_refused() {
+        let state = crate::test_env::isolated_virtum_state();
+        let paths = crate::config::VirtumPaths::resolve().unwrap();
+        let work = state.root().join("work");
+        let proj_a = work.join("a");
+        let proj_b = work.join("b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        let inst = paths.instances.join("vm-a");
+        fs::create_dir_all(&inst).unwrap();
+        save_project_dir(&inst, &proj_a.canonicalize().unwrap()).unwrap();
+        let metadata = r#"{"instances":[{"id":"vm-a","os":"debian-12","status":"stopped",
+            "user":"virtum","hostname":"a","lab_name":"a","machine_name":"web",
+            "created_at":"2026-12-20T09:00:00Z"}]}"#;
+        fs::write(&paths.metadata, metadata).unwrap();
+        let work_abs = work.canonicalize().unwrap();
+
+        // Lab b : partage rw sur `work`, qui contient le projet de a (sans partage).
+        let rw = [("w/all".to_string(), work_abs.clone(), true)];
+        let err = ensure_not_nested_across_instances(&paths, &rw, &proj_b)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("web"), "{err:#}");
+        // En lecture seule : accepté.
+        let ro = [("w/all".to_string(), work_abs.clone(), false)];
+        ensure_not_nested_across_instances(&paths, &ro, &proj_b)
+            .await
+            .unwrap();
+
+        // a sert un partage rw sur `work` : le Virtumfile de b (dedans) est refusé.
+        save_mounts_state(
+            &inst,
+            &[ResolvedMount {
+                name: "all".into(),
+                host: "..".into(),
+                guest: "~/all".into(),
+                host_abs: work_abs.clone(),
+                guest_path: "/home/virtum/all".into(),
+                socket_path: PathBuf::new(),
+                virtiofsd_pid: None,
+                virtumfile_dir: Some(proj_a.canonicalize().unwrap()),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+        let vf_b = proj_b.join("Virtumfile");
+        assert!(ensure_virtumfile_outside_writable_shares(&vf_b).is_err());
+        // Un Virtumfile hors du partage passe.
+        let elsewhere = state.root().join("ailleurs");
+        fs::create_dir_all(&elsewhere).unwrap();
+        ensure_virtumfile_outside_writable_shares(&elsewhere.join("Virtumfile")).unwrap();
+    }
+
     /// Audit : un partage remplacé par un lien symbolique après la création est refusé
     /// avant de relancer virtiofsd.
     #[test]
@@ -1201,7 +1323,8 @@ mod tests {
         fs::set_permissions(&share, fs::Permissions::from_mode(0o2775)).unwrap();
         restrict_share_root("share", &share).unwrap();
         let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o2770);
+        // Le bit setgid du dossier est gardé ; groupe et « autres » perdent tout.
+        assert_eq!(mode, 0o2700);
         // Idempotent.
         restrict_share_root("share", &share).unwrap();
         let _ = fs::remove_dir_all(d);
@@ -1233,29 +1356,22 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
-    /// Audit : l'accès groupe est retiré quand le groupe du dossier contient d'autres comptes.
+    /// Audit : l'accès groupe est toujours retiré, sans énumérer les membres du groupe
+    /// (l'énumération NSS n'est ni fiable avec un annuaire ni sûre entre threads).
     #[test]
-    fn share_root_loses_shared_group_access() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn share_root_always_loses_group_access() {
+        use std::os::unix::fs::PermissionsExt;
         let d = scratch("share-group");
         let share = d.join("share");
         fs::create_dir_all(&share).unwrap();
-        // kvm contient souvent libvirt-qemu ; ignoré si on n'en est pas membre.
-        let chgrp_ok = std::process::Command::new("chgrp")
-            .arg("kvm")
-            .arg(&share)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if chgrp_ok {
-            fs::set_permissions(&share, fs::Permissions::from_mode(0o775)).unwrap();
-            let gid = fs::metadata(&share).unwrap().gid();
-            let shared =
-                crate::share_access::group_has_other_members(gid, crate::fsutil::current_uid());
-            restrict_share_root("share", &share).unwrap();
-            let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode, if shared { 0o700 } else { 0o770 });
-        }
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o775)).unwrap();
+        restrict_share_root("share", &share).unwrap();
+        let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        fs::set_permissions(&share, fs::Permissions::from_mode(0o750)).unwrap();
+        restrict_share_root("share", &share).unwrap();
+        let mode = fs::metadata(&share).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
         let _ = fs::remove_dir_all(d);
     }
 

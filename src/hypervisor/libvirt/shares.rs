@@ -250,14 +250,7 @@ fn start_virtiofsd(
     })?;
 
     let log_path = instance_dir.join(format!("virtiofs-{mount_name}.log"));
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)
-        .with_context(
-            || tr!(fr: "Impossible d'ouvrir {}", en: "Cannot open {}", log_path.display()),
-        )?;
+    let log_writer = spawn_bounded_log(&log_path, VIRTIOFSD_LOG_MAX_BYTES)?;
 
     // Sans --sandbox=none, virtiofsd peut quitter si uidmap/newuidmap est absent.
     // --killpriv-v2 : toute écriture, chown ou troncature par l'invité efface les bits
@@ -306,7 +299,7 @@ fn start_virtiofsd(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log_file));
+        .stderr(Stdio::from(log_writer));
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -325,6 +318,9 @@ fn start_virtiofsd(
     })?;
 
     let daemon_pid = child.id();
+    // Ne garder aucune copie du bout écrivain du journal : le relais doit voir la fin de
+    // fichier quand virtiofsd s'arrête.
+    drop(cmd);
 
     // Attendre que le socket soit prêt et que le démon reste vivant
     for _ in 0..50 {
@@ -381,6 +377,52 @@ fn start_virtiofsd(
 
 /// Nombre de lignes du journal de virtiofsd recopiées dans un message d'erreur.
 const VIRTIOFSD_LOG_LINES: usize = 12;
+
+/// Taille maximale du journal de virtiofsd. virtiofsd 1.10 (Ubuntu 24.04) écrit deux lignes
+/// d'erreur par requête FUSE quand il ne tourne pas en root : sans plafond, un invité qui crée
+/// des fichiers dans un partage remplirait le disque de la racine d'état.
+const VIRTIOFSD_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Ouvre le journal (vidé à chaque démarrage, sans suivre de lien) et lance un relais détaché
+/// qui y recopie au plus `max` octets reçus sur un tube, puis continue de lire sans écrire :
+/// virtiofsd n'est jamais bloqué sur un tube plein et le journal ne dépasse jamais `max`.
+/// Le relais s'arrête quand le dernier écrivain (virtiofsd) ferme le tube. Renvoie le bout
+/// écrivain, à donner comme stderr à virtiofsd.
+fn spawn_bounded_log(log_path: &Path, max: u64) -> Result<std::io::PipeWriter> {
+    let log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log_path)
+        .with_context(
+            || tr!(fr: "Impossible d'ouvrir {}", en: "Cannot open {}", log_path.display()),
+        )?;
+    let (reader, writer) = std::io::pipe().context(tr!(
+        fr: "Impossible de créer le tube du journal de virtiofsd",
+        en: "Cannot create the virtiofsd log pipe"
+    ))?;
+    // Script constant ; la seule valeur (le plafond) passe en paramètre positionnel.
+    let mut relay = Command::new("sh");
+    relay
+        .args(["-c", "head -c \"$1\"; exec cat >/dev/null", "sh"])
+        .arg(max.to_string())
+        .stdin(Stdio::from(reader))
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::null());
+    unsafe {
+        relay.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    relay.spawn().context(tr!(
+        fr: "Impossible de lancer le relais du journal de virtiofsd (sh, head, cat)",
+        en: "Cannot start the virtiofsd log relay (sh, head, cat)"
+    ))?;
+    Ok(writer)
+}
 
 /// Dernières lignes non vides d'un journal (au plus 8 Kio lus en fin de fichier), indentées,
 /// caractères de contrôle neutralisés. `None` si le fichier est absent ou vide.
@@ -439,7 +481,7 @@ mod tests {
 
     #[test]
     fn log_tail_keeps_the_last_lines_without_control_characters() {
-        let dir = std::env::temp_dir().join(format!("virtum-logtail-{}", std::process::id()));
+        let dir = crate::test_env::private_temp_dir("logtail");
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("virtiofs-src.log");
         assert_eq!(log_tail(&log, 3), None);
@@ -452,6 +494,50 @@ mod tests {
             "  b\n  c\\u{1b}[31m rouge\\u{1b}[0m\n  d"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Audit : le journal de virtiofsd est vidé au démarrage et plafonné ; au-delà du
+    /// plafond le relais continue de lire, donc virtiofsd n'est jamais bloqué.
+    #[test]
+    fn virtiofsd_log_is_truncated_and_capped_while_the_pipe_keeps_draining() {
+        use std::io::Write;
+        let dir = crate::test_env::private_temp_dir("virtiofs-log");
+        let log = dir.join("virtiofs-src.log");
+        fs::write(&log, vec![b'x'; 4096]).unwrap();
+        let max = 64 * 1024;
+        let mut writer = spawn_bounded_log(&log, max).unwrap();
+        // Bien plus que le plafond et que la capacité d'un tube (64 Kio) : sans relais qui
+        // continue de lire, cette écriture bloquerait.
+        let line = b"ERROR virtiofsd::passthrough::credentials failed to change uid back to root\n";
+        for _ in 0..20_000 {
+            writer.write_all(line).unwrap();
+        }
+        drop(writer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fs::metadata(&log).unwrap().len() < max && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let content = fs::read(&log).unwrap();
+        assert_eq!(content.len() as u64, max);
+        assert!(
+            content.starts_with(b"ERROR virtiofsd"),
+            "ancien contenu non vidé"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Le journal n'est jamais ouvert à travers un lien symbolique.
+    #[test]
+    fn virtiofsd_log_refuses_a_symlink() {
+        let dir = crate::test_env::private_temp_dir("virtiofs-log-link");
+        let target = dir.join("target");
+        fs::write(&target, b"keep").unwrap();
+        let log = dir.join("virtiofs-src.log");
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(spawn_bounded_log(&log, 1024).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

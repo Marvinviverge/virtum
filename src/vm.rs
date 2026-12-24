@@ -72,6 +72,9 @@ pub struct VmLaunchConfig {
     pub nic_mac: Option<String>,
     /// Virtumfile `ip:` (réservation déjà posée sur le réseau du lab).
     pub static_ip: Option<String>,
+    /// Dossier (canonique) du Virtumfile d'une machine de lab : enregistré dans le dossier
+    /// d'instance, même sans partage, pour qu'aucun partage inscriptible ne vienne le couvrir.
+    pub project_dir: Option<PathBuf>,
 }
 
 impl VmLaunchConfig {
@@ -96,6 +99,7 @@ impl VmLaunchConfig {
             restart: None,
             nic_mac: None,
             static_ip: None,
+            project_dir: None,
         }
     }
 
@@ -241,6 +245,9 @@ pub async fn launch_vm_inner(
     // Partages demandés mais virtiofsd inutilisable : refus net avant de créer quoi que ce soit.
     hypervisor::current().check_shares(&config.resolved_mounts)?;
     prepare_new_instance_dir(instance_dir)?;
+    if let Some(dir) = &config.project_dir {
+        mounts::save_project_dir(instance_dir, dir)?;
+    }
 
     let image = resolve_image(&config.os, &paths.images)?;
     let base_image = ensure_image(&image).await?;

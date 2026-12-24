@@ -425,8 +425,7 @@ mod tests {
 
     #[test]
     fn orphans_result_suggests_destroy_or_manual_cleanup() {
-        let dir = std::env::temp_dir().join(format!("virtum-doctor-orph-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("doctor-orph");
         std::fs::create_dir_all(dir.join("vm-perm-test")).unwrap();
         let orphans = Orphans {
             domains: strings(&["vm-18a0ec445896", "vm-aa-test6"]),
@@ -446,8 +445,7 @@ mod tests {
 
     #[test]
     fn base_images_check_detects_missing_base() {
-        let dir = std::env::temp_dir().join(format!("virtum-doctor-base-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_env::private_temp_dir("doctor-base");
         let instance_dir = dir.join("instances").join("vm-test01");
         std::fs::create_dir_all(&instance_dir).unwrap();
         let base = dir.join("base.qcow2");
