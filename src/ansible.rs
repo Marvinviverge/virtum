@@ -119,10 +119,11 @@ pub fn require_tools(spec: &virtumfile::AnsibleSpec) -> Result<()> {
     if !command_in_path("ansible-playbook") {
         bail!(tr!(
             fr: "`ansible-playbook` est introuvable : installez Ansible \
-             (ex. `sudo apt install ansible-core`) ou retirez la section `ansible:` du Virtumfile.",
+             (`{}`) ou retirez la section `ansible:` du Virtumfile.",
             en: "`ansible-playbook` not found: install Ansible \
-             (e.g. `sudo apt install ansible-core`) or remove the `ansible:` section \
-             from the Virtumfile."
+             (`{}`) or remove the `ansible:` section \
+             from the Virtumfile.",
+            crate::host_packages::install_command(crate::host_packages::ANSIBLE)
         ));
     }
     if spec.requirements.is_some() && !command_in_path("ansible-galaxy") {

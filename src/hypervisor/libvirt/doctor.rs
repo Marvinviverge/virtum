@@ -11,7 +11,10 @@ use std::process::Command;
 use crate::bridge_network;
 use crate::config;
 use crate::doctor::{check_binary, CheckResult};
+use crate::host_packages::{install_command, install_hint};
 use crate::tr;
+
+use super::packages;
 
 /// Outils du moteur, contrôlés avant `ssh`.
 pub(super) fn tool_checks() -> Vec<CheckResult> {
@@ -19,27 +22,21 @@ pub(super) fn tool_checks() -> Vec<CheckResult> {
         check_binary(
             "qemu-img",
             &["--version"],
-            &tr!(
-                fr: "Installez qemu-utils (ex. sudo apt install qemu-utils).",
-                en: "Install qemu-utils (e.g. sudo apt install qemu-utils)."
-            ),
+            &install_hint(packages::QEMU_IMG),
         ),
         check_binary(
             "virsh",
             &["--version"],
-            &tr!(
-                fr: "Installez libvirt-clients (ex. sudo apt install libvirt-clients).",
-                en: "Install libvirt-clients (e.g. sudo apt install libvirt-clients)."
-            ),
+            &install_hint(packages::LIBVIRT_CLIENT),
         ),
         check_binary(
             "cloud-localds",
             &["--help"],
-            &tr!(
-                fr: "Installez cloud-image-utils (ex. sudo apt install cloud-image-utils).",
-                en: "Install cloud-image-utils (e.g. sudo apt install cloud-image-utils)."
-            ),
+            &install_hint(packages::CLOUD_LOCALDS),
         ),
+        // Sans ACL, un disque de VM en marche est illisible là où libvirt l'attribue à un
+        // groupe propre à QEMU (Debian, Fedora, Arch) : plus d'instantanés.
+        check_binary("setfacl", &["--version"], &install_hint(packages::ACL)),
     ]
 }
 
@@ -50,8 +47,9 @@ pub(super) fn host_checks(paths: &config::VirtumPaths) -> Vec<CheckResult> {
             "socat",
             &["-V"],
             &tr!(
-                fr: "Requis pour `ports:` dans le Virtumfile (ex. sudo apt install socat).",
-                en: "Required for `ports:` in the Virtumfile (e.g. sudo apt install socat)."
+                fr: "Requis pour `ports:` dans le Virtumfile ({}).",
+                en: "Required for `ports:` in the Virtumfile ({}).",
+                install_command(packages::SOCAT)
             ),
         ),
         check_virtiofsd(),
@@ -115,10 +113,9 @@ fn check_virtiofsd() -> CheckResult {
     }
     let Some(path) = super::shares::resolve_virtiofsd_path() else {
         return unavailable(tr!(
-            fr: "absent (sudo apt install virtiofsd ; paquet inexistant sur Debian 12 et \
-                 Ubuntu 22.04)",
-            en: "missing (sudo apt install virtiofsd; no such package on Debian 12 and \
-                 Ubuntu 22.04)"
+            fr: "absent ({} ; paquet inexistant sur Debian 12 et Ubuntu 22.04)",
+            en: "missing ({}; no such package on Debian 12 and Ubuntu 22.04)",
+            install_command(packages::VIRTIOFSD)
         ));
     };
     match Command::new(&path).arg("--version").output() {
@@ -167,6 +164,12 @@ fn check_virtiofsd() -> CheckResult {
     }
 }
 
+/// Fedora (SELinux) et Arch n'ont pas AppArmor : leur réclamer sa règle n'aurait pas de sens.
+fn apparmor_enabled() -> bool {
+    std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+        .is_ok_and(|v| v.trim() == "Y")
+}
+
 fn check_apparmor_virtiofs() -> CheckResult {
     const NAME: &str = "AppArmor virtiofs (Virtum)"; // i18n-ok
     if !config::uses_var_lib_storage() {
@@ -176,6 +179,16 @@ fn check_apparmor_virtiofs() -> CheckResult {
             detail: tr!(
                 fr: "Stockage sous ~/.virtum — règle dédiée non requise.",
                 en: "Storage under ~/.virtum — no dedicated rule required."
+            ),
+        };
+    }
+    if !apparmor_enabled() {
+        return CheckResult {
+            name: NAME.to_string(),
+            ok: true,
+            detail: tr!(
+                fr: "AppArmor n'est pas actif sur cet hôte — règle non requise.",
+                en: "AppArmor is not active on this host — no rule required."
             ),
         };
     }
@@ -435,17 +448,18 @@ fn check_libvirt_default_network() -> CheckResult {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
+        let start = packages::start_command();
         return CheckResult {
             name,
             ok: false,
             detail: tr!(
                 fr: "Le réseau « default » est introuvable ou inaccessible: {stderr}. \
                      Vérifiez que libvirt est installé et démarré \
-                     (sudo systemctl enable --now libvirtd), puis : \
+                     ({start}), puis : \
                      virsh -c qemu:///system net-list --all",
                 en: "The 'default' network is missing or unreachable: {stderr}. \
                      Check that libvirt is installed and running \
-                     (sudo systemctl enable --now libvirtd), then: \
+                     ({start}), then: \
                      virsh -c qemu:///system net-list --all"
             ),
         };

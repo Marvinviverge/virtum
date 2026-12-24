@@ -31,9 +31,10 @@ fn ensure_socat() -> Result<()> {
     }
     bail!(tr!(
         fr: "socat est requis pour le mapping de ports (`ports:` dans le Virtumfile). \
-         Installez-le : sudo apt install socat",
+         Installez-le : {}",
         en: "socat is required for port mapping (`ports:` in the Virtumfile). \
-         Install it: sudo apt install socat"
+         Install it: {}",
+        crate::host_packages::install_command(super::packages::SOCAT)
     ));
 }
 

@@ -369,8 +369,8 @@ fn setfacl_available() -> bool {
 }
 
 /// Garde à l'utilisateur l'accès au disque de sa VM en marche. libvirt l'attribue alors au
-/// compte de QEMU : `libvirt-qemu:kvm` sur Debian (l'utilisateur est dans `kvm`), mais
-/// `qemu:qemu` sur Fedora, où le mode 0660 l'empêcherait de lire son propre disque
+/// compte de QEMU : `libvirt-qemu:kvm` sur Ubuntu (l'utilisateur est dans `kvm`), mais
+/// `libvirt-qemu:libvirt-qemu` sur Debian et Arch, `qemu:qemu` sur Fedora, où le mode 0660 l'empêcherait de lire son propre disque
 /// (instantanés, tailles). L'ACL nominative survit au changement de propriétaire.
 fn keep_user_access(disk: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;

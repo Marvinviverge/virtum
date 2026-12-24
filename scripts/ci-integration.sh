@@ -15,6 +15,8 @@ STATE="${VIRTUM_STATE_DIR:-/var/lib/virtum}"
 KEY="$STATE/keys/virtum_id_ed25519"
 HTTP_PORT=18098
 export VIRTUM_LANG=en
+# Le script lit aussi la sortie de virsh : en anglais, même sur un hôte en français.
+virsh() { LC_ALL=C command virsh "$@"; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 

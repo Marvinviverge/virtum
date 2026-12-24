@@ -149,6 +149,7 @@ pub(super) fn resize_cow_disk(disk_path: &Path, target: &DiskSize) -> Result<boo
 /// Image de base d'un disque COW (`None` si le disque est autonome). Lecture seule (`-U`),
 /// fonctionne VM allumée et même si l'image de base a disparu.
 pub(super) fn backing_file(disk_path: &Path) -> Result<Option<PathBuf>> {
+    ensure_readable(disk_path)?;
     let output = run_command(
         "qemu-img",
         &["info", "-U", "--output=json", path_arg(disk_path)?],
@@ -178,11 +179,34 @@ fn tag_for(name: &str) -> String {
 }
 
 pub(super) fn disk_info(disk_path: &Path) -> Result<DiskInfo> {
+    ensure_readable(disk_path)?;
     let output = run_command(
         "qemu-img",
         &["info", "-U", "--output=json", path_arg(disk_path)?],
     )?;
     parse_disk_info(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// VM démarrée sans ACL (`setfacl` absent, ou Virtum 1.5.1) : son disque est au compte de
+/// QEMU et le reste jusqu'à l'arrêt de la VM.
+fn ensure_readable(disk_path: &Path) -> Result<()> {
+    match std::fs::File::open(disk_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err).with_context(|| {
+                tr!(
+                    fr: "Le disque {} n'est pas lisible tant que la VM tourne. Vérifiez que \
+                         setfacl est installé ({}), puis arrêtez et relancez la VM une fois \
+                         (`virtum stop`, `virtum start`).",
+                    en: "The disk {} cannot be read while the VM is running. Check that \
+                         setfacl is installed ({}), then stop and start the VM once \
+                         (`virtum stop`, `virtum start`).",
+                    disk_path.display(),
+                    crate::host_packages::install_command(super::packages::ACL)
+                )
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_disk_info(json: &str) -> Result<DiskInfo> {
