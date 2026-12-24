@@ -120,11 +120,18 @@ machines:
       - ./out:~/out:rw
 EOF
 doctor_out="$("$VIRTUM" doctor 2>&1)"
+# Root dans la VM ne peut pas poser d'exécutable setuid au nom de l'utilisateur de l'hôte.
+check_no_setuid() { # $1 : dossier de l'hôte partagé en rw sous ~/out
+  if vm_ssh "$m_id" "$m_ip" 'cp /bin/true out/s && sudo chmod 4755 out/s'; then fail "chmod setuid accepté dans un partage rw"; fi
+  [[ -f "$1/s" && ! -u "$1/s" ]] || fail "fichier setuid sur l'hôte"
+  echo "chmod setuid refusé dans le partage rw"
+}
 check_rw_share() { # partage rw : la VM écrit, l'hôte lit
   "$VIRTUM" up -f "$1"
   m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
   vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
   [[ "$(cat "$(dirname "$1")/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  check_no_setuid "$(dirname "$1")/out"
   confirm "$VIRTUM" down -f "$1" --destroy --purge
 }
 if grep -q "shared folders (\`mounts:\`) do not" <<< "$doctor_out"; then
@@ -154,6 +161,7 @@ else
   if vm_ssh "$m_id" "$m_ip" touch src/x 2>/dev/null; then fail "partage en lecture seule inscriptible"; fi
   vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
   [[ "$(cat "$lab/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  check_no_setuid "$lab/out"
   confirm "$VIRTUM" down -f "$lab/Virtumfile" --destroy --purge
 fi
 end

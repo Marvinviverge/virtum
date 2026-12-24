@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.5.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.3) · 24/12/2026 | **Sécurité** : une VM ne peut plus poser de programme setuid dans un partage `rw`, ni bloquer `virtum up`, `start` ou `stop` avec un agent invité hostile. Mise à jour conseillée ; arrêtez puis relancez ensuite les VM en marche. |
 | [**1.5.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.2) · 24/12/2026 | **Corrections** : Virtum fonctionne sur un poste en français (ou toute autre langue) et sur Fedora avec `setfacl` ; instantanés d'une VM en marche réparés sur Debian, Fedora et Arch, cassés par la 1.5.1. |
 | [**1.5.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.1) · 24/12/2026 | **Sécurité** : quinze correctifs issus d'un nouvel audit (sources Ansible, partages, fichiers des VM, sessions SSH, sortie d'Ansible, ports). Mise à jour conseillée. |
 | [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 20/12/2026 | **Pannes provoquées** (`virtum chaos`) : latence, perte, partition, débit, coupure, gel, arrêt brutal et disque lent sur un lab en marche, puis tout réparer d'une commande. |
@@ -238,7 +239,7 @@ machines:
       - ./out:~/out:rw          # la VM peut écrire
 ```
 
-Les partages passent par virtiofs. La lecture seule est imposée côté hôte. Un partage `rw` ne peut contenir ni le Virtumfile ni les fichiers Ansible, et les partages ne s'imbriquent pas. `down --destroy --purge` supprime aussi les dossiers créés pour les partages.
+Les partages passent par virtiofs. La lecture seule est imposée côté hôte. Un partage `rw` ne peut contenir ni le Virtumfile ni les fichiers Ansible, et les partages ne s'imbriquent pas. Dans un partage `rw`, la VM ne peut pas poser les bits setuid et setgid (`chmod u+s`, `g+s`), dossiers compris. `down --destroy --purge` supprime aussi les dossiers créés pour les partages.
 
 ### Ansible
 

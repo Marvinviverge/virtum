@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 
 use super::access as libvirt_access;
+use super::setid_filter;
 use crate::mounts::{
     load_mounts_state, restrict_share_root, save_mounts_state, socket_path_for,
     validate_stored_share, ResolvedMount, MOUNTS_STATE_FILE,
@@ -226,6 +227,14 @@ fn read_only_unavailable(mount_name: &str) -> String {
     )
 }
 
+/// Virtum lancé en root : capacités retirées à virtiofsd pour un partage en écriture.
+/// - `fsetid` : avec elle, le noyau n'efface plus les bits setuid à l'écriture. Un fichier
+///   créé avec ces bits puis rempli par l'invité deviendrait un exécutable setuid root ;
+/// - `mknod` : l'invité pourrait créer un fichier de périphérique ouvrant un disque de l'hôte.
+///
+/// Un compte ordinaire n'a aucune des deux.
+const ROOT_DROPPED_CAPS: &str = "--modcaps=-fsetid:-mknod";
+
 fn start_virtiofsd(
     instance_dir: &Path,
     mount_name: &str,
@@ -296,15 +305,31 @@ fn start_virtiofsd(
         "--killpriv-v2",
         "--cache=auto",
     ]);
+    if !read_only && crate::fsutil::current_uid() == 0 {
+        cmd.arg(ROOT_DROPPED_CAPS);
+    }
     if let Some(group) = libvirt_access::virtiofs_socket_group() {
         cmd.args(["--socket-group", group]);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_writer));
+    // Écriture : l'invité ne doit pas pouvoir poser d'exécutable setuid au nom de
+    // l'utilisateur. Inutile en lecture seule, où l'hôte refuse déjà tout `chmod`.
+    let setid_filter = if read_only {
+        None
+    } else {
+        Some(setid_filter::program().context(tr!(
+            fr: "Filtre seccomp indisponible sur cette architecture : partage en écriture refusé",
+            en: "seccomp filter unavailable on this architecture: writable share refused"
+        ))?)
+    };
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setsid();
+            if let Some(filter) = &setid_filter {
+                setid_filter::install(filter)?;
+            }
             Ok(())
         });
     }
