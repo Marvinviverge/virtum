@@ -238,7 +238,7 @@ machines:
       - ./out:~/out:rw          # the VM can write
 ```
 
-Shares use virtiofs. Read-only access is enforced on the host. A `rw` share cannot contain the Virtumfile or the Ansible files, and shares cannot be nested. `down --destroy --purge` also deletes the folders created for shares.
+Shares use virtiofs. Read-only access is enforced on the host. A `rw` share cannot contain the Virtumfile or the Ansible files, and shares cannot be nested. In a `rw` share, the VM cannot set the setuid or setgid bits (`chmod u+s`, `g+s`), folders included. `down --destroy --purge` also deletes the folders created for shares.
 
 ### Ansible
 

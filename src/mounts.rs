@@ -435,11 +435,12 @@ pub fn socket_path_for(instance_dir: &Path, name: &str) -> PathBuf {
 
 /// Ferme la racine d'un partage à tout autre compte local avant de lancer virtiofsd.
 ///
-/// virtiofsd s'exécute sous l'utilisateur Virtum : root dans l'invité peut créer dans le
-/// partage un exécutable setuid/setgid appartenant à cet utilisateur (un `chmod 6755` du
-/// propriétaire n'est filtré ni par virtiofsd ni par le noyau ; `--killpriv-v2` n'efface ces
-/// bits qu'à l'écriture). Les partages imbriqués étant refusés, la racine est le seul chemin
-/// d'accès ; elle ne doit être traversable par personne d'autre :
+/// virtiofsd s'exécute sous l'utilisateur Virtum : les fichiers déposés par l'invité lui
+/// appartiennent. Les partages imbriqués étant refusés, la racine est le seul chemin
+/// d'accès ; elle ne doit être traversable par personne d'autre au lancement. Root dans
+/// l'invité peut ensuite la rouvrir (`chmod` du point de montage) : ce qui l'empêche d'y
+/// poser un exécutable setuid au nom de l'utilisateur, c'est le filtre seccomp de virtiofsd
+/// (`hypervisor/libvirt/setid_filter.rs`), pas ce mode.
 /// - entrée ACL nommée donnant `x` à un autre compte ou à un groupe : partage refusé (choix
 ///   délibéré de l'utilisateur, on ne l'efface pas) ;
 /// - accès groupe et « autres » : toujours retirés (mode 0700 au plus).

@@ -2,6 +2,16 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Sécurité
+
+Correctifs des deux derniers constats de l'audit de la 1.5.0, reproduits dans de vraies VM.
+
+- **Partages `rw`** : root dans la VM pouvait rouvrir le dossier partagé aux autres comptes de l'hôte (`chmod 0777` du point de montage) et y poser un exécutable setuid au nom de l'utilisateur, qu'un autre compte local pouvait lancer. virtiofsd tourne maintenant sous un filtre seccomp qui lui interdit les bits setuid et setgid. Si Virtum est lancé en root, virtiofsd perd aussi les droits de garder ces bits à l'écriture et de créer des fichiers de périphérique. Conséquence : depuis la VM, `chmod g+s` échoue aussi sur un dossier d'un partage `rw`. Les VM en marche doivent être arrêtées puis relancées. Pour chercher un fichier posé avant la mise à jour : `find <dossier partagé> -type f -perm /6000`.
+- **Agent invité hostile** : une VM en bridge dont l'agent ne répondait jamais bloquait `virtum up` et `virtum start` sans limite, malgré le délai annoncé. Virtum n'utilise plus la source de libvirt qui attend l'agent sans limite, et lui laisse 5 secondes ailleurs.
+- **`virtum stop`** : l'arrêt passe par ACPI, sans attendre l'agent invité. Un agent qui ne répondait pas le retardait d'une minute.
+
 ## [1.5.2] - 2026-12-24
 
 ### Corrections

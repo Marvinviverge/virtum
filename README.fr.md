@@ -238,7 +238,7 @@ machines:
       - ./out:~/out:rw          # la VM peut écrire
 ```
 
-Les partages passent par virtiofs. La lecture seule est imposée côté hôte. Un partage `rw` ne peut contenir ni le Virtumfile ni les fichiers Ansible, et les partages ne s'imbriquent pas. `down --destroy --purge` supprime aussi les dossiers créés pour les partages.
+Les partages passent par virtiofs. La lecture seule est imposée côté hôte. Un partage `rw` ne peut contenir ni le Virtumfile ni les fichiers Ansible, et les partages ne s'imbriquent pas. Dans un partage `rw`, la VM ne peut pas poser les bits setuid et setgid (`chmod u+s`, `g+s`), dossiers compris. `down --destroy --purge` supprime aussi les dossiers créés pour les partages.
 
 ### Ansible
 
