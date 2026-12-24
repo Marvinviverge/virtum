@@ -32,6 +32,7 @@ mod network;
 mod ownership;
 mod packages;
 mod ports;
+mod setid_filter;
 mod shares;
 mod wsl;
 

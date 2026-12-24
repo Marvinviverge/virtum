@@ -791,7 +791,9 @@ pub fn shutdown_domain(vm_id: &str) -> Result<()> {
     if state == "in shutdown" || !domain_is_active(&state) {
         return Ok(());
     }
-    run_virsh(&["shutdown", vm_id]).map(|_| ())
+    // Par ACPI seulement : sans `--mode`, libvirt demande d'abord à l'agent invité, qui peut
+    // ne pas répondre et bloquer l'arrêt une minute.
+    run_virsh(&["shutdown", vm_id, "--mode", "acpi"]).map(|_| ())
 }
 
 /// Idempotent: succeeds if the domain is already stopped or undefined.
@@ -829,12 +831,15 @@ pub fn undefine_domain(vm_id: &str) -> Result<()> {
     run_virsh(&["undefine", vm_id]).map(|_| ())
 }
 
-/// Tries several `domifaddr` sources (lease, agent, default).
+/// Interroge plusieurs sources de `domifaddr` (défaut, baux, ARP).
+///
+/// Jamais `--source agent` : libvirt y attend la réponse de l'agent invité sans limite, et
+/// garde la VM verrouillée même une fois virsh tué. Un invité hostile bloquerait ainsi
+/// Virtum. L'agent est interrogé à part, avec une limite (`guest_agent_interfaces`).
 pub fn domifaddr_all_sources(vm_id: &str) -> Vec<String> {
     let variants: &[&[&str]] = &[
         &["domifaddr", vm_id],
         &["domifaddr", vm_id, "--source", "lease"],
-        &["domifaddr", vm_id, "--source", "agent"],
         &["domifaddr", vm_id, "--source", "arp"],
     ];
     variants
@@ -893,18 +898,24 @@ pub fn neighbor_ipv4_for_mac(mac: &str) -> Option<String> {
     None
 }
 
-pub fn guest_network_ipv4_from_agent(vm_id: &str) -> Option<String> {
+/// Délai laissé à l'agent invité pour répondre : il est aux mains de l'invité.
+const GUEST_AGENT_TIMEOUT_SECS: &str = "5";
+
+/// Interfaces réseau vues par l'agent invité (JSON brut), `None` s'il ne répond pas à temps.
+fn guest_agent_interfaces(vm_id: &str) -> Option<String> {
     let output = run_virsh(&[
         "qemu-agent-command",
+        "--timeout",
+        GUEST_AGENT_TIMEOUT_SECS,
         vm_id,
         r#"{"execute":"guest-network-get-interfaces"}"#,
     ])
     .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_guest_network_interfaces_json(stdout.trim())
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn guest_network_ipv4_from_agent(vm_id: &str) -> Option<String> {
+    parse_guest_network_interfaces_json(&guest_agent_interfaces(vm_id)?)
 }
 
 pub fn parse_all_ipv4_from_guest_agent_json(raw: &str) -> Vec<String> {
@@ -951,17 +962,9 @@ pub fn parse_guest_network_interfaces_json(raw: &str) -> Option<String> {
 }
 
 pub fn guest_network_bridge_ipv4_from_agent(vm_id: &str) -> Option<String> {
-    let output = run_virsh(&[
-        "qemu-agent-command",
-        vm_id,
-        r#"{"execute":"guest-network-get-interfaces"}"#,
-    ])
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    select_best_bridge_ipv4(parse_all_ipv4_from_guest_agent_json(stdout.trim()))
+    select_best_bridge_ipv4(parse_all_ipv4_from_guest_agent_json(
+        &guest_agent_interfaces(vm_id)?,
+    ))
 }
 
 fn select_best_guest_ipv4(ips: Vec<String>, bridge_lan: bool) -> Option<String> {
@@ -1191,6 +1194,12 @@ mod tests {
                 assert!(
                     !(raw_run || raw_command && name != "hypervisor/libvirt/domain.rs"),
                     "{name}:{} appelle virsh sans -c qemu:///system : {line}",
+                    i + 1
+                );
+                // Audit : libvirt attend sans limite l'agent invité derrière cette source.
+                assert!(
+                    !line.contains(concat!("\"--source\", ", "\"agent\"")),
+                    "{name}:{} interroge l'agent invité sans limite : {line}",
                     i + 1
                 );
             }

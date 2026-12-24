@@ -125,6 +125,9 @@ check_rw_share() { # partage rw : la VM écrit, l'hôte lit
   m_id="$(vm_field m 3)"; m_ip="$(vm_field m 7)"
   vm_ssh "$m_id" "$m_ip" 'echo depuis-vm > out/r.txt'
   [[ "$(cat "$(dirname "$1")/out/r.txt")" == depuis-vm ]] || fail "écriture rw invisible sur l'hôte"
+  # Root dans la VM ne peut pas y poser d'exécutable setuid au nom de l'utilisateur de l'hôte.
+  if vm_ssh "$m_id" "$m_ip" 'cp /bin/true out/s && sudo chmod 4755 out/s'; then fail "chmod setuid accepté dans un partage rw"; fi
+  [[ -f "$(dirname "$1")/out/s" && ! -u "$(dirname "$1")/out/s" ]] || fail "fichier setuid sur l'hôte"
   confirm "$VIRTUM" down -f "$1" --destroy --purge
 }
 if grep -q "shared folders (\`mounts:\`) do not" <<< "$doctor_out"; then
