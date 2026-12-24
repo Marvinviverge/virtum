@@ -6,9 +6,18 @@ use anyhow::{bail, Context, Result};
 
 use crate::tr;
 
+/// Commande dont Virtum lit la sortie : `LC_ALL=C` force l'anglais. Sans lui, un poste dans
+/// une autre langue reçoit une sortie traduite (« Actif : oui » au lieu de « Active: yes »
+/// pour virsh) que Virtum ne reconnaît pas.
+pub fn tool(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
 /// Runs a program with structured arguments (no shell).
 pub fn run_command(program: &str, args: &[&str]) -> Result<Output> {
-    let output = Command::new(program)
+    let output = tool(program)
         .args(args)
         .output()
         .with_context(|| tr!(fr: "Impossible d'exécuter {program}", en: "Cannot run {program}"))?;
@@ -82,6 +91,12 @@ pub fn host_script_hint(name: &str) -> String {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn tools_answer_in_english() {
+        let out = run_command("sh", &["-c", "printf %s \"$LC_ALL\""]).unwrap();
+        assert_eq!(out.stdout, b"C");
+    }
 
     #[test]
     fn find_in_finds_executables_only() {

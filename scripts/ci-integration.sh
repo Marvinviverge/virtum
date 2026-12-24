@@ -15,6 +15,8 @@ STATE="${VIRTUM_STATE_DIR:-/var/lib/virtum}"
 KEY="$STATE/keys/virtum_id_ed25519"
 HTTP_PORT=18098
 export VIRTUM_LANG=en
+# Le script lit aussi la sortie de virsh : en anglais, même sur un hôte en français.
+virsh() { LC_ALL=C command virsh "$@"; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -64,7 +66,8 @@ echo "type de machine : $machine"
 ip="$(vm_field ci-vm 7)"
 [[ "$(vm_ssh "$id" "$ip" hostname)" == ci-vm ]] || fail "SSH impossible après start"
 confirm "$VIRTUM" destroy ci-vm
-if "$VIRTUM" ps -a | grep -q "^ci-vm "; then fail "ci-vm toujours listée après destroy"; fi
+list="$("$VIRTUM" ps -a)" # à part : dans « if … | grep », un échec de virtum passerait pour « absente »
+if grep -q "^ci-vm " <<< "$list"; then fail "ci-vm toujours listée après destroy"; fi
 [[ ! -d "$STATE/instances/$id" ]] || fail "dossier d'instance encore présent"
 end
 
@@ -138,7 +141,8 @@ elif grep -q "read-only shares unavailable" <<< "$doctor_out"; then
     fail "partage en lecture seule accepté alors que doctor le dit impossible"
   fi
   grep -q "Read-only volume 'src'" "$WORK/up.log" || { cat "$WORK/up.log"; fail "refus sans message clair"; }
-  if "$VIRTUM" ps -a | grep -q "ci-mnt"; then fail "VM créée malgré le refus"; fi
+  list="$("$VIRTUM" ps -a)"
+  if grep -q "ci-mnt" <<< "$list"; then fail "VM créée malgré le refus"; fi
   echo "lecture seule impossible sur cet hôte : refus clair ; essai d'un partage rw"
   mkdir -p "$WORK/rw"
   printf 'name: ci-rw\nsubnet: 10.99.0.0/24\nmachines:\n  m:\n    os: debian-13\n    mounts:\n      - ./out:~/out:rw\n' > "$WORK/rw/Virtumfile"

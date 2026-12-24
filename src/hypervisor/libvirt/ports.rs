@@ -31,9 +31,10 @@ fn ensure_socat() -> Result<()> {
     }
     bail!(tr!(
         fr: "socat est requis pour le mapping de ports (`ports:` dans le Virtumfile). \
-         Installez-le : sudo apt install socat",
+         Installez-le : {}",
         en: "socat is required for port mapping (`ports:` in the Virtumfile). \
-         Install it: sudo apt install socat"
+         Install it: {}",
+        crate::host_packages::install_command(super::packages::SOCAT)
     ));
 }
 
@@ -89,7 +90,7 @@ pub fn start_instance_proxies(
 
 /// Version de socat (`socat -V`), ex. `(1, 8)`.
 fn socat_version() -> Option<(u32, u32)> {
-    let output = Command::new("socat").arg("-V").output().ok()?;
+    let output = crate::command::tool("socat").arg("-V").output().ok()?;
     parse_socat_version(&String::from_utf8_lossy(&output.stdout))
 }
 

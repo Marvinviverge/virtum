@@ -28,6 +28,7 @@ PACKAGES=(
   cloud-image-utils
   openssh-client
   socat
+  acl
   virtiofsd
   bubblewrap
 )

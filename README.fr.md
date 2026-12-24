@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.5.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.2) · 24/12/2026 | **Corrections** : Virtum fonctionne sur un poste en français (ou toute autre langue) et sur Fedora avec `setfacl` ; instantanés d'une VM en marche réparés sur Debian, Fedora et Arch, cassés par la 1.5.1. |
 | [**1.5.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.1) · 24/12/2026 | **Sécurité** : quinze correctifs issus d'un nouvel audit (sources Ansible, partages, fichiers des VM, sessions SSH, sortie d'Ansible, ports). Mise à jour conseillée. |
 | [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 20/12/2026 | **Pannes provoquées** (`virtum chaos`) : latence, perte, partition, débit, coupure, gel, arrêt brutal et disque lent sur un lab en marche, puis tout réparer d'une commande. |
 | [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 20/12/2026 | **Windows 11 (WSL2)** validé, Windows Famille compris ; une VM coupée brutalement juste après sa création ne perd plus son réseau. |
@@ -122,7 +123,7 @@ virtum doctor
 ```bash
 # Fedora
 sudo dnf install qemu-kvm libvirt-daemon-kvm libvirt-daemon-config-network libvirt-client \
-  qemu-img cloud-utils openssh-clients socat
+  qemu-img cloud-utils openssh-clients socat acl
 sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
   virtnodedevd.socket virtnwfilterd.socket virtlogd.socket virtlockd.socket
 ```
@@ -149,7 +150,7 @@ sudo ./scripts/setup-var-lib.sh
 virtum doctor
 ```
 
-Paquets installés par `setup-host.sh` (Debian/Ubuntu) : `qemu-kvm`, `libvirt-daemon-system`, `libvirt-clients`, `qemu-utils`, `cloud-image-utils`, `openssh-client`, `socat`, `virtiofsd`, `bubblewrap`. Sur une autre distribution, installez leurs équivalents et ajoutez votre compte aux groupes `libvirt` et `kvm`.
+Paquets installés par `setup-host.sh` (Debian/Ubuntu) : `qemu-kvm`, `libvirt-daemon-system`, `libvirt-clients`, `qemu-utils`, `cloud-image-utils`, `openssh-client`, `socat`, `acl`, `virtiofsd`, `bubblewrap`. Sur une autre distribution, installez leurs équivalents et ajoutez votre compte aux groupes `libvirt` et `kvm`.
 
 ## Démarrage rapide
 

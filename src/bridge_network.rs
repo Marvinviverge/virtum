@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use crate::command::tool;
 use crate::tr;
 
 /// Capacité de l'hôte à exposer des VM sur le LAN via bridge.
@@ -222,7 +222,7 @@ fn is_wireless(name: &str) -> bool {
 
 /// IPv4 source de la route par défaut (IP du PC sur le LAN / partage actif).
 pub fn host_primary_ipv4() -> Option<String> {
-    let output = Command::new("ip")
+    let output = tool("ip")
         .args(["-4", "route", "show", "default"])
         .output()
         .ok()?;
@@ -248,7 +248,7 @@ fn parse_default_route_src(route_output: &str) -> Option<String> {
 
 /// Interface portant la route par défaut IPv4 (`ip -4 route show default`).
 pub fn default_route_interface() -> Option<String> {
-    let output = Command::new("ip")
+    let output = tool("ip")
         .args(["-4", "route", "show", "default"])
         .output()
         .ok()?;
@@ -285,7 +285,7 @@ fn interface_oper_up(name: &str) -> bool {
 }
 
 fn interface_has_ipv4(name: &str) -> bool {
-    let output = Command::new("ip")
+    let output = tool("ip")
         .args(["-4", "-o", "addr", "show", "dev", name])
         .output();
     let Ok(output) = output else {
