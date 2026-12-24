@@ -35,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.5.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.2) · 2026-12-24 | **Fixes**: Virtum works on hosts set to a language other than English and on Fedora with `setfacl`; snapshots of running VMs work again on Debian, Fedora and Arch (broken by 1.5.1). |
 | [**1.5.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.1) · 2026-12-24 | **Security**: fifteen fixes from a new audit (Ansible sources, shares, VM files, SSH sessions, Ansible output, ports). Upgrading is recommended. |
 | [**1.5.0**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.0) · 2026-12-20 | **Fault injection** (`virtum chaos`): latency, loss, partition, bandwidth, link cut, freeze, crash and slow disk on a running lab, then fix everything with one command. |
 | [**1.4.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.4.3) · 2026-12-20 | **Windows 11 (WSL2)** validated, Windows Home included; a VM powered off abruptly right after creation no longer loses its network. |
