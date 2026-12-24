@@ -1,5 +1,6 @@
 //! Provisionnement Ansible d'un lab depuis l'hôte (`ansible:`, `virtum provision`, v0.8).
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -223,6 +224,9 @@ async fn prepare_inventory(
 async fn run_inherited(mut cmd: tokio::process::Command) -> Result<i32> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if wants_ansible_colors(std::io::stdout().is_terminal(), |k| std::env::var_os(k)) {
+        cmd.env("ANSIBLE_FORCE_COLOR", "1");
+    }
     let mut child = cmd.spawn().context(tr!(
         fr: "Impossible de lancer la commande",
         en: "Cannot run the command"
@@ -255,8 +259,23 @@ async fn run_inherited(mut cmd: tokio::process::Command) -> Result<i32> {
     Ok(status.code().unwrap_or(130))
 }
 
+/// Ansible ne colore que si sa sortie est un terminal, or elle passe par Virtum : les
+/// couleurs sont demandées quand celle de Virtum en est un, sauf choix de l'utilisateur
+/// (`NO_COLOR`, `ANSIBLE_NOCOLOR`, `ANSIBLE_FORCE_COLOR`) ou terminal sans couleur.
+fn wants_ansible_colors(
+    stdout_is_terminal: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    stdout_is_terminal
+        && var("TERM").is_some_and(|t| !t.is_empty() && t != "dumb")
+        && ["NO_COLOR", "ANSIBLE_NOCOLOR", "ANSIBLE_FORCE_COLOR"]
+            .iter()
+            .all(|k| var(k).is_none())
+}
+
 /// Recopie un flux vers stdout ou stderr par morceaux (une invite sans saut de ligne
-/// s'affiche tout de suite), neutralisé par [`crate::output::sanitize_terminal`].
+/// s'affiche tout de suite), neutralisé par
+/// [`crate::output::sanitize_terminal_keep_colors`].
 async fn relay_sanitized(mut reader: impl tokio::io::AsyncRead + Unpin, to_stderr: bool) {
     use std::io::Write;
     use tokio::io::AsyncReadExt;
@@ -287,15 +306,15 @@ async fn relay_sanitized(mut reader: impl tokio::io::AsyncRead + Unpin, to_stder
     }
 }
 
-/// Neutralise un morceau de flux. Une séquence UTF-8 coupée en fin de morceau est gardée
-/// dans `pending` pour le morceau suivant.
+/// Neutralise un morceau de flux, couleurs de texte gardées. Un caractère UTF-8 ou une
+/// séquence de couleur coupés en fin de morceau restent dans `pending` pour le suivant.
 fn sanitize_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
     pending.extend_from_slice(chunk);
-    let keep = incomplete_utf8_tail(pending);
+    let keep = incomplete_utf8_tail(pending).max(crate::output::incomplete_color_tail(pending));
     let split = pending.len() - keep;
     let text = String::from_utf8_lossy(&pending[..split]).into_owned();
     pending.drain(..split);
-    crate::output::sanitize_terminal(&text)
+    crate::output::sanitize_terminal_keep_colors(&text)
 }
 
 /// Longueur d'une séquence UTF-8 commencée mais pas terminée à la fin de `bytes`.
@@ -930,6 +949,40 @@ pub fn provision(file: Option<PathBuf>, args: Vec<String>, insecure_ssh: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les couleurs d'Ansible passent, même coupées entre deux morceaux ; le reste non.
+    #[test]
+    fn ansible_colors_survive_the_relay() {
+        let raw = b"\x1b[0;32mok: [web]\x1b[0m \x1b[38;5;208mx \x1b[8mcache\x1b[2J\x1b]0;t\x07";
+        let expected =
+            "\x1b[0;32mok: [web]\x1b[0m \x1b[38;5;208mx \\u{1b}[8mcache\\u{1b}[2J\\u{1b}]0;t\\u{7}";
+        for cut in 0..raw.len() {
+            let mut pending = Vec::new();
+            let mut text = sanitize_stream_chunk(&mut pending, &raw[..cut]);
+            text.push_str(&sanitize_stream_chunk(&mut pending, &raw[cut..]));
+            assert_eq!(text, expected, "coupure à {cut}");
+            assert!(pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn colors_are_requested_only_for_a_color_terminal() {
+        let env = |vars: &'static [(&str, &str)]| {
+            move |k: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        assert!(wants_ansible_colors(true, env(&[("TERM", "xterm")])));
+        assert!(!wants_ansible_colors(false, env(&[("TERM", "xterm")])));
+        assert!(!wants_ansible_colors(true, env(&[("TERM", "dumb")])));
+        assert!(!wants_ansible_colors(true, env(&[])));
+        for k in ["NO_COLOR", "ANSIBLE_NOCOLOR", "ANSIBLE_FORCE_COLOR"] {
+            let var = |name: &str| (name == k || name == "TERM").then(|| "1".into());
+            assert!(!wants_ansible_colors(true, var), "{k}");
+        }
+    }
 
     /// Audit run-5 : la sortie d'Ansible (avertissements de module écrits par l'invité) est
     /// neutralisée avant d'atteindre le terminal, même coupée au milieu d'un caractère.
