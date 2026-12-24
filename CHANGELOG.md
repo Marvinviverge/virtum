@@ -2,7 +2,7 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
-## [1.5.1] - 2026-12-23
+## [1.5.1] - 2026-12-24
 
 ### Sécurité
 
