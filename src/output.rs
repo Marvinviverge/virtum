@@ -113,13 +113,13 @@ pub(crate) fn incomplete_color_tail(bytes: &[u8]) -> usize {
 #[macro_export]
 macro_rules! verr {
     (fr: $fr:literal, en: $en:literal $(, $($arg:tt)+)?) => {
-        eprintln!("{}", $crate::output::prefixed(&$crate::tr!(fr: $fr, en: $en $(, $($arg)+)?)))
+        $crate::console::write_stderr(format_args!("{}\n", $crate::output::prefixed(&$crate::tr!(fr: $fr, en: $en $(, $($arg)+)?))))
     };
     () => {
-        eprintln!("{}", $crate::output::prefixed(""))
+        $crate::console::write_stderr(format_args!("{}\n", $crate::output::prefixed("")))
     };
     ($($arg:tt)*) => {
-        eprintln!("{}", $crate::output::prefixed(&format!($($arg)*)))
+        $crate::console::write_stderr(format_args!("{}\n", $crate::output::prefixed(&format!($($arg)*))))
     };
 }
 
@@ -129,13 +129,13 @@ macro_rules! verr {
 #[macro_export]
 macro_rules! vout {
     (fr: $fr:literal, en: $en:literal $(, $($arg:tt)+)?) => {
-        println!("{}", $crate::output::prefixed(&$crate::tr!(fr: $fr, en: $en $(, $($arg)+)?)))
+        $crate::console::write_stdout(format_args!("{}\n", $crate::output::prefixed(&$crate::tr!(fr: $fr, en: $en $(, $($arg)+)?))))
     };
     () => {
-        println!("{}", $crate::output::prefixed(""))
+        $crate::console::write_stdout(format_args!("{}\n", $crate::output::prefixed("")))
     };
     ($($arg:tt)*) => {
-        println!("{}", $crate::output::prefixed(&format!($($arg)*)))
+        $crate::console::write_stdout(format_args!("{}\n", $crate::output::prefixed(&format!($($arg)*))))
     };
 }
 

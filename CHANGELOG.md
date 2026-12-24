@@ -2,6 +2,12 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Corrections
+
+- **Sortie coupée** : une commande dont la sortie est fermée avant la fin (`virtum ps | head -1`) ne plante plus avec « failed printing to stdout: Broken pipe » et le code 101. La fin de l'affichage est perdue, mais la commande va au bout de son travail : `virtum up | head` ne laisse pas un lab à moitié créé.
+
 ## [1.5.1] - 2026-12-24
 
 ### Sécurité

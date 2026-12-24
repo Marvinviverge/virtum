@@ -1,3 +1,9 @@
+// En premier : ses macros `println!`, `eprintln!`… remplacent celles de la bibliothèque
+// standard dans tous les modules déclarés après.
+#[macro_use]
+#[doc(hidden)]
+pub mod console;
+
 pub mod ansible;
 pub mod apply;
 pub mod bridge_network;
