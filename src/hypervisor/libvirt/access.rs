@@ -1,8 +1,9 @@
-//! Permissions pour que QEMU système (`libvirt-qemu`) lise les disques Virtum.
+//! Permissions pour que QEMU système (voir [`QEMU_USERS`]) lise les disques Virtum.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
@@ -11,14 +12,16 @@ use crate::config::{self, VirtumPaths};
 use crate::tr;
 
 pub const LIBVIRT_GROUP: &str = "libvirt";
-/// Groupe partagé par l'utilisateur Virtum et `libvirt-qemu` (sockets virtiofs).
+/// Groupe partagé par l'utilisateur Virtum et QEMU (sockets virtiofs).
 pub const KVM_GROUP: &str = "kvm";
-const LIBVIRT_QEMU_USER: &str = "libvirt-qemu";
+/// Compte sous lequel libvirt lance QEMU : `libvirt-qemu` sur Debian, Ubuntu et Arch, `qemu`
+/// sur Fedora, RHEL et openSUSE.
+const QEMU_USERS: [&str; 2] = ["libvirt-qemu", "qemu"];
 /// Image de base partagée : lisible par tous, modifiable par personne.
 const BASE_IMAGE_MODE: u32 = 0o444;
 /// Disque et ISO cloud-init d'une VM : propriétaire et groupe `libvirt`, rien pour les
 /// « autres ». L'ISO contient la clé privée d'hôte de l'invité et le disque ses données ;
-/// QEMU y accède par l'ACL `libvirt-qemu` ou par la réattribution dynamique de libvirt
+/// QEMU y accède par l'ACL à son nom ou par la réattribution dynamique de libvirt
 /// (`dynamic_ownership`), jamais par les bits « autres ».
 const DATA_FILE_MODE: u32 = 0o660;
 
@@ -41,14 +44,14 @@ pub fn prepare_storage_for_system_qemu(
 pub fn permission_denied_hint(paths: &VirtumPaths) -> String {
     if config::uses_var_lib_storage() {
         return tr!(
-            fr: "QEMU système (libvirt-qemu) ne peut pas accéder aux fichiers ou sockets virtiofs sous {}.\n\
+            fr: "QEMU système ne peut pas accéder aux fichiers ou sockets virtiofs sous {}.\n\
              Sur Ubuntu/Debian, AppArmor bloque souvent les sockets virtiofsd externes :\n\
                sudo {}\n\
              Puis vérifiez les groupes libvirt et kvm (virtum doctor). Si besoin :\n\
                sudo chown -R \"$USER:libvirt\" {}\n\
                sudo chgrp -R kvm {}/instances\n\
              Relancez ensuite virtum up.",
-            en: "System QEMU (libvirt-qemu) cannot access the files or virtiofs sockets under {}.\n\
+            en: "System QEMU cannot access the files or virtiofs sockets under {}.\n\
              On Ubuntu/Debian, AppArmor often blocks external virtiofsd sockets:\n\
                sudo {}\n\
              Then check the libvirt and kvm groups (virtum doctor). If needed:\n\
@@ -63,12 +66,12 @@ pub fn permission_denied_hint(paths: &VirtumPaths) -> String {
     }
 
     tr!(
-        fr: "QEMU système (libvirt-qemu) ne peut pas lire les disques sous {} (AppArmor bloque souvent $HOME).\n\
+        fr: "QEMU système ne peut pas lire les disques sous {} (AppArmor bloque souvent $HOME).\n\
          Solution recommandée (une fois) :\n\
            sudo {}\n\
          Puis relancez virtum run (stockage dans /var/lib/virtum).\n\
          Alternative : setfacl sur $HOME + chown de l'image — voir README.",
-        en: "System QEMU (libvirt-qemu) cannot read the disks under {} (AppArmor often blocks $HOME).\n\
+        en: "System QEMU cannot read the disks under {} (AppArmor often blocks $HOME).\n\
          Recommended fix (once):\n\
            sudo {}\n\
          Then run virtum run again (storage in /var/lib/virtum).\n\
@@ -91,8 +94,9 @@ fn prepare_var_lib_storage(
     for file in [base_image, disk_path, iso_path] {
         set_libvirt_group_readable(file, false)?;
     }
+    keep_user_access(disk_path)?;
     set_base_image_read_only(base_image)?;
-    // Ne pas passer instance_dir en groupe « libvirt » : libvirt-qemu n'y est pas.
+    // Ne pas passer instance_dir en groupe « libvirt » : QEMU n'y est pas.
     if config::uses_var_lib_storage() {
         ensure_qemu_can_traverse(&paths.root)?;
         ensure_qemu_can_traverse(&paths.instances)?;
@@ -130,8 +134,8 @@ fn prepare_home_storage(
 
     // Avec setfacl, l'ACL nominative suffit : pas de o+x sur $HOME (sinon tout compte
     // local pourrait traverser $HOME et atteindre les dossiers partagés). Sans setfacl,
-    // seul o+x permet à libvirt-qemu d'atteindre les disques.
-    if !setfacl_available() {
+    // seul o+x permet à QEMU d'atteindre les disques.
+    if acl_user().is_none() {
         for dir in [
             home,
             &paths.root,
@@ -155,6 +159,7 @@ fn prepare_home_storage(
     for file in [base_image, disk_path, iso_path] {
         prepare_data_file_for_qemu(file)?;
     }
+    keep_user_access(disk_path)?;
     set_base_image_read_only(base_image)
 }
 
@@ -172,12 +177,12 @@ fn prepare_data_file_for_qemu(path: &Path) -> Result<()> {
 
     if meta.uid() != current_uid {
         anyhow::bail!(tr!(
-            fr: "Le fichier {} appartient à uid {} (souvent libvirt-qemu après un run libvirt). \
+            fr: "Le fichier {} appartient à uid {} (souvent le compte de QEMU après un run libvirt). \
              Repassez-le sous votre utilisateur :\n\
                sudo chown \"$USER:{LIBVIRT_GROUP}\" {}\n\
                chmod 660 {}\n\
              Ou migrez vers /var/lib/virtum : sudo ./scripts/setup-var-lib.sh",
-            en: "The file {} belongs to uid {} (often libvirt-qemu after a libvirt run). \
+            en: "The file {} belongs to uid {} (often the QEMU account after a libvirt run). \
              Give it back to your user:\n\
                sudo chown \"$USER:{LIBVIRT_GROUP}\" {}\n\
                chmod 660 {}\n\
@@ -274,32 +279,32 @@ fn group_gid(name: &str) -> Option<u32> {
 }
 
 fn grant_qemu_acl(path: &Path, is_dir: bool) -> Result<()> {
-    if !setfacl_available() {
+    let Some(user) = acl_user() else {
         return Ok(());
-    }
+    };
     let spec = if is_dir {
-        format!("u:{LIBVIRT_QEMU_USER}:rx")
+        format!("u:{user}:rx")
     } else {
-        format!("u:{LIBVIRT_QEMU_USER}:r")
+        format!("u:{user}:r")
     };
     run_command("setfacl", &["-m", &spec, path_arg(path)?]).with_context(|| {
         tr!(
             fr: "setfacl {spec} a échoué sur {}. \
-             libvirt-qemu doit traverser ce chemin pour virtiofs.",
+             {user} doit traverser ce chemin pour virtiofs.",
             en: "setfacl {spec} failed on {}. \
-             libvirt-qemu must traverse this path for virtiofs.",
+             {user} must traverse this path for virtiofs.",
             path.display()
         )
     })?;
     Ok(())
 }
 
-/// ACL traversée seule (`x`) : libvirt-qemu atteint les chemins sans lister le répertoire.
+/// ACL traversée seule (`x`) : QEMU atteint les chemins sans lister le répertoire.
 fn grant_qemu_traverse_acl(path: &Path) -> Result<()> {
-    if !setfacl_available() {
+    let Some(user) = acl_user() else {
         return Ok(());
-    }
-    let spec = format!("u:{LIBVIRT_QEMU_USER}:x");
+    };
+    let spec = format!("u:{user}:x");
     run_command("setfacl", &["-m", &spec, path_arg(path)?]).with_context(|| {
         tr!(
             fr: "setfacl {spec} a échoué sur {}.",
@@ -312,42 +317,86 @@ fn grant_qemu_traverse_acl(path: &Path) -> Result<()> {
 
 /// ACL lecture+écriture sur un socket vhost-user (connexion QEMU).
 fn grant_qemu_socket_acl(path: &Path) -> Result<()> {
-    if !setfacl_available() {
+    let Some(user) = acl_user() else {
         return Ok(());
-    }
-    let spec = format!("u:{LIBVIRT_QEMU_USER}:rw");
+    };
+    let spec = format!("u:{user}:rw");
     run_command("setfacl", &["-m", &spec, path_arg(path)?]).with_context(|| {
         tr!(
             fr: "setfacl {spec} a échoué sur {}. \
-             QEMU (libvirt-qemu) ne pourra pas se connecter au socket virtiofs.",
+             QEMU ({user}) ne pourra pas se connecter au socket virtiofs.",
             en: "setfacl {spec} failed on {}. \
-             QEMU (libvirt-qemu) will not be able to connect to the virtiofs socket.",
+             QEMU ({user}) will not be able to connect to the virtiofs socket.",
             path.display()
         )
     })?;
     Ok(())
 }
 
-/// libvirt-qemu n'est pas dans le groupe « libvirt » : traversée + ACL sur les répertoires.
+/// QEMU n'est pas dans le groupe « libvirt » : traversée + ACL sur les répertoires.
 fn ensure_qemu_can_traverse(dir: &Path) -> Result<()> {
     ensure_others_traverse(dir)?;
     grant_qemu_acl(dir, true)
 }
 
 fn set_default_qemu_acl(dir: &Path) -> Result<()> {
-    if !setfacl_available() {
+    let Some(user) = acl_user() else {
         return Ok(());
-    }
-    let spec = format!("u:{LIBVIRT_QEMU_USER}:rx");
+    };
+    let spec = format!("u:{user}:rx");
     run_command("setfacl", &["-d", "-m", &spec, path_arg(dir)?]).map(|_| ())
 }
 
+/// Compte à inscrire dans les ACL. `None` sans setfacl, ou si aucun des comptes connus
+/// n'existe : Virtum se rabat alors sur les droits Unix (groupe kvm, traversée).
+fn acl_user() -> Option<&'static str> {
+    static USER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *USER.get_or_init(|| {
+        setfacl_available()
+            .then(|| pick_qemu_user(user_exists))
+            .flatten()
+    })
+}
+
 fn setfacl_available() -> bool {
-    std::process::Command::new("setfacl")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        crate::command::tool("setfacl")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// Garde à l'utilisateur l'accès au disque de sa VM en marche. libvirt l'attribue alors au
+/// compte de QEMU : `libvirt-qemu:kvm` sur Debian (l'utilisateur est dans `kvm`), mais
+/// `qemu:qemu` sur Fedora, où le mode 0660 l'empêcherait de lire son propre disque
+/// (instantanés, tailles). L'ACL nominative survit au changement de propriétaire.
+fn keep_user_access(disk: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = crate::fsutil::current_uid();
+    if !setfacl_available() || fs::metadata(disk).map(|m| m.uid()).ok() != Some(uid) {
+        return Ok(());
+    }
+    let spec = format!("u:{uid}:rw");
+    run_command("setfacl", &["-m", &spec, path_arg(disk)?]).with_context(|| {
+        tr!(
+            fr: "setfacl {spec} a échoué sur {}.",
+            en: "setfacl {spec} failed on {}.",
+            disk.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn pick_qemu_user(exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    QEMU_USERS.into_iter().find(|user| exists(user))
+}
+
+/// Le compte existe, y compris s'il vient d'un annuaire (`getpwnam`).
+fn user_exists(name: &str) -> bool {
+    std::ffi::CString::new(name).is_ok_and(|c| !unsafe { libc::getpwnam(c.as_ptr()) }.is_null())
 }
 
 fn ensure_others_traverse(dir: &Path) -> Result<()> {
@@ -377,7 +426,7 @@ fn ensure_others_traverse(dir: &Path) -> Result<()> {
 /// Répertoire instance avant virtiofsd : QEMU système doit atteindre les sockets.
 pub fn prepare_instance_dir_for_virtiofs(instance_dir: &Path) -> Result<()> {
     if config::uses_var_lib_storage() {
-        // libvirt-qemu n'est pas dans le groupe « libvirt », seulement « kvm ».
+        // QEMU n'est pas dans le groupe « libvirt », seulement « kvm ».
         if let Some(instances) = instance_dir.parent() {
             ensure_qemu_can_traverse(instances)?;
             if let Some(root) = instances.parent() {
@@ -440,18 +489,18 @@ fn set_private_instance_dir(instance_dir: &Path) -> Result<()> {
             )
         },
     )?;
-    // L'ACL nominative (si setfacl existe) recalcule le masque à r-x : libvirt-qemu
+    // L'ACL nominative (si setfacl existe) recalcule le masque à r-x : QEMU
     // traverse ; l'entrée du groupe kvm reste --x ; aucune écriture pour personne d'autre.
     grant_qemu_acl(instance_dir, true)
 }
 
-/// Socket vhost-user : propriétaire seul + ACL `libvirt-qemu:rw` (QEMU). Sans setfacl,
+/// Socket vhost-user : propriétaire seul + ACL `rw` pour QEMU. Sans setfacl,
 /// repli sur le groupe kvm (0660) avec un avertissement.
 pub fn prepare_virtiofs_socket(socket_path: &Path) -> Result<()> {
     if !path_is_socket(socket_path) {
         return Ok(());
     }
-    if setfacl_available() {
+    if acl_user().is_some() {
         fs::set_permissions(socket_path, Permissions::from_mode(0o600)).with_context(|| {
             tr!(
                 fr: "Impossible de chmod 600 sur {}",
@@ -467,7 +516,7 @@ pub fn prepare_virtiofs_socket(socket_path: &Path) -> Result<()> {
 
 /// `--socket-group` à passer à virtiofsd : seulement sans setfacl (repli groupe kvm).
 pub fn virtiofs_socket_group() -> Option<&'static str> {
-    if setfacl_available() {
+    if acl_user().is_some() {
         None
     } else {
         Some(KVM_GROUP)
@@ -479,9 +528,9 @@ fn warn_socket_group_fallback_once() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         crate::verr!(
-            fr: "Avertissement : setfacl absent ; les sockets virtiofs sont ouverts au groupe kvm \
+            fr: "Avertissement : pas d'ACL possible (setfacl absent ou compte de QEMU inconnu) ; les sockets virtiofs sont ouverts au groupe kvm \
              (tout membre de kvm peut s'y connecter). Installez le paquet acl.",
-            en: "Warning: setfacl is missing; the virtiofs sockets are open to the kvm group \
+            en: "Warning: ACLs are not possible (setfacl missing or unknown QEMU account); the virtiofs sockets are open to the kvm group \
              (any kvm member can connect to them). Install the acl package."
         );
     }
@@ -529,6 +578,43 @@ fn set_base_image_read_only(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 37 : sur Fedora le compte est `qemu`, `setfacl` y refusait `libvirt-qemu`.
+    #[test]
+    fn qemu_account_depends_on_the_distribution() {
+        assert_eq!(
+            pick_qemu_user(|u| u == "libvirt-qemu"),
+            Some("libvirt-qemu")
+        );
+        assert_eq!(pick_qemu_user(|u| u == "qemu"), Some("qemu"));
+        assert_eq!(pick_qemu_user(|_| false), None);
+        assert!(user_exists("root"));
+        assert!(!user_exists("compte-virtum-inexistant"));
+    }
+
+    /// Fedora : le disque d'une VM en marche est à `qemu:qemu` ; l'utilisateur doit garder un
+    /// accès à son nom, sans rien donner aux autres comptes.
+    #[test]
+    fn user_keeps_a_named_access_to_its_disk() {
+        if !setfacl_available() {
+            return;
+        }
+        let dir = crate::test_env::private_temp_dir("acl-disk");
+        fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("disk.qcow2");
+        fs::write(&disk, b"qcow2").unwrap();
+        fs::set_permissions(&disk, Permissions::from_mode(DATA_FILE_MODE)).unwrap();
+
+        keep_user_access(&disk).unwrap();
+        let acl = run_command("getfacl", &["-n", "-p", path_arg(&disk).unwrap()]).unwrap();
+        let acl = String::from_utf8_lossy(&acl.stdout).into_owned();
+        let entry = format!("user:{}:rw-", crate::fsutil::current_uid());
+        assert!(acl.contains(&entry), "{acl}");
+        assert!(acl.contains("other::---"), "{acl}");
+        let mode = fs::metadata(&disk).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, DATA_FILE_MODE);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn base_image_becomes_read_only() {

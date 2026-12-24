@@ -122,7 +122,7 @@ virtum doctor
 ```bash
 # Fedora
 sudo dnf install qemu-kvm libvirt-daemon-kvm libvirt-daemon-config-network libvirt-client \
-  qemu-img cloud-utils openssh-clients socat
+  qemu-img cloud-utils openssh-clients socat acl
 sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
   virtnodedevd.socket virtnwfilterd.socket virtlogd.socket virtlockd.socket
 ```

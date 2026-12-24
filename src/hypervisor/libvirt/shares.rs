@@ -156,7 +156,7 @@ fn ensure_virtiofs_socket_running(instance_dir: &Path, mount: &mut ResolvedMount
 
 /// `virtiofsd --readonly` existe (virtiofsd ≥ 1.11).
 fn virtiofsd_supports_readonly(virtiofsd: &Path) -> bool {
-    Command::new(virtiofsd)
+    crate::command::tool(virtiofsd)
         .arg("--help")
         .output()
         .map(|o| {

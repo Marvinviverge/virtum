@@ -6,7 +6,6 @@
 //! d'autre : ni « autres », ni le groupe, ni une entrée ACL nommée.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result};
 
@@ -58,7 +57,7 @@ pub fn named_acl_traversers(text: &str, uid: u32) -> Vec<String> {
 /// Lit les ACL de `path` (`getfacl`). Sans `getfacl`, aucune ACL n'a pu être posée par les
 /// outils usuels : liste vide.
 pub fn named_acl_traversers_of(path: &Path, uid: u32) -> Result<Vec<String>> {
-    let output = match Command::new("getfacl")
+    let output = match crate::command::tool("getfacl")
         .args(["-n", "-p", "--omit-header"])
         .arg(path)
         .output()
