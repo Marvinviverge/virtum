@@ -214,17 +214,23 @@ jobs:
           sudo virsh -c qemu:///system net-info default | grep -q 'Active:.*yes' || sudo virsh -c qemu:///system net-start default
 
       # Debian, Fedora et Arch donnent le disque d'une VM en marche à un groupe propre à QEMU
-      # (Ubuntu : kvm), et virsh y traduit sa sortie. Les runners sont tous sous Ubuntu en
-      # anglais : sans cette étape, ces deux différences ne seraient jamais testées.
+      # (Ubuntu : kvm) et traduisent la sortie de virsh (Ubuntu ne fournit pas ces
+      # traductions). Les runners sont tous sous Ubuntu : sans cette étape, ces deux
+      # différences ne seraient jamais testées.
       - name: Imiter Debian, en français
         if: matrix.os == 'ubuntu-24.04'
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libvirt-l10n locales
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q gettext locales
           sudo locale-gen fr_FR.UTF-8
+          printf 'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n' > fr.po
+          tr() { printf 'msgid "%s"\nmsgstr "%s"\n' "$1" "$2" >> fr.po; }
+          tr 'Active:' 'Actif :'; tr 'Autostart:' 'Démarrage automatique :'; tr 'yes' 'oui'; tr 'no' 'non'
+          tr 'running' "en cours d'exécution"; tr 'paused' 'mis en pause'; tr 'shut off' 'fermé'
+          sudo msgfmt -o /usr/share/locale/fr/LC_MESSAGES/libvirt.mo fr.po
           echo 'group = "libvirt-qemu"' | sudo tee -a /etc/libvirt/qemu.conf
           sudo systemctl restart libvirtd
           echo LANG=fr_FR.UTF-8 >> "$GITHUB_ENV"
-          LANG=fr_FR.UTF-8 sudo --preserve-env=LANG virsh -c qemu:///system net-info default | grep 'Actif'
+          sudo env LC_ALL=fr_FR.UTF-8 virsh -c qemu:///system net-info default | tee /dev/stderr | grep -q 'Actif :.*oui'
 
       # sudo -u relit les groupes du compte : libvirt et kvm, sans nouvelle session.
       - name: Test d'intégration
