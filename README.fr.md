@@ -131,6 +131,23 @@ sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
 
 Sur Fedora, le réseau `default` démarre seul et choisit un sous-réseau libre. Avec SELinux en mode enforcing (le réglage par défaut), les dossiers partagés (`mounts:`) ne sont pas disponibles : Virtum les refuse avec un message clair. Tout le reste fonctionne.
 
+**VM sans accès à Internet, avec Docker installé** (constaté sur Fedora 45) : une VM démarre, obtient une adresse et joint l'hôte (`ping 192.168.122.1`), mais pas Internet (`ping 1.1.1.1` reste sans réponse). Quand Docker gère iptables, il peut passer la politique de la chaîne `FORWARD` à `DROP`. Avec le pare-feu iptables de libvirt, c'est sans effet : les règles de libvirt sont dans la même chaîne et acceptent le trafic des VM avant. Avec le pare-feu nftables de libvirt (par défaut sur Fedora 41 et plus récent), les règles de libvirt sont dans leur propre table, et le `DROP` de Docker jette quand même le trafic : dans nftables, un `accept` dans une table n'empêche pas un `drop` dans une autre. Pour savoir si vous êtes concerné :
+
+```bash
+sudo iptables -S FORWARD | head -1            # « -P FORWARD DROP » : la politique de Docker est en place
+sudo iptables -S FORWARD | grep -c LIBVIRT    # « 0 » : les règles de libvirt ne sont pas dans cette chaîne
+sudo nft list tables | grep libvirt           # « table ip libvirt_network » : libvirt utilise nftables
+```
+
+Vous n'êtes concerné que si les trois correspondent et que vos VM n'ont pas accès à Internet. Le correctif n'autorise que les ponts des VM dans la chaîne `DOCKER-USER`, que Docker réserve à vos propres règles (`virbr…` pour le réseau `default` de `virtum run`, `vbr…` pour les labs). La condition `conntrack` ne laisse entrer que les réponses aux connexions ouvertes par les VM. Ces règles disparaissent au redémarrage : mettez-les dans une unité systemd ou dans la configuration de votre pare-feu pour les garder.
+
+```bash
+sudo iptables -I DOCKER-USER -i virbr+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o virbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+sudo iptables -I DOCKER-USER -i vbr+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o vbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
 ```bash
 # Arch Linux (redémarrez d'abord si le noyau vient d'être mis à jour)
 sudo pacman -S qemu-base libvirt dnsmasq cloud-image-utils openssh socat virtiofsd bubblewrap

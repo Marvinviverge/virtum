@@ -2,6 +2,12 @@
 
 Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Documentation
+
+- **VM sans accès à Internet avec Docker** (README, section Fedora) : quand Docker passe la politique de la chaîne iptables `FORWARD` à `DROP` et que libvirt utilise son pare-feu nftables (par défaut sur Fedora 41 et plus récent), les VM joignent l'hôte mais pas Internet. Le README donne les commandes pour savoir si l'on est concerné et un correctif ciblé : des règles dans la chaîne `DOCKER-USER`, qui n'autorisent que les ponts des VM.
+
 ## [1.5.3] - 2026-12-24
 
 ### Sécurité

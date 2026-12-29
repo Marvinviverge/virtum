@@ -131,6 +131,23 @@ sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
 
 On Fedora, the `default` network starts on its own and picks a free subnet. With SELinux in enforcing mode (the default), shared folders (`mounts:`) are not available: Virtum refuses them with a clear message. Everything else works.
 
+**VMs without Internet access, with Docker installed** (seen on Fedora 45): a VM starts, gets an address and reaches the host (`ping 192.168.122.1`), but not the Internet (`ping 1.1.1.1` gets no answer). When Docker manages iptables, it can set the policy of the `FORWARD` chain to `DROP`. With libvirt's iptables firewall, this does no harm: libvirt's rules are in the same chain and accept the VMs' traffic first. With libvirt's nftables firewall (the default on Fedora 41 and newer), libvirt's rules are in their own table, and Docker's `DROP` still drops the traffic: in nftables, an `accept` in one table does not stop a `drop` in another. To check whether you are affected:
+
+```bash
+sudo iptables -S FORWARD | head -1            # "-P FORWARD DROP": Docker's policy is in place
+sudo iptables -S FORWARD | grep -c LIBVIRT    # "0": libvirt's rules are not in this chain
+sudo nft list tables | grep libvirt           # "table ip libvirt_network": libvirt uses nftables
+```
+
+You are affected only if all three match and your VMs have no Internet access. The fix allows only the VM bridges in the `DOCKER-USER` chain, which Docker keeps for your own rules (`virbr…` for the `default` network used by `virtum run`, `vbr…` for labs). The `conntrack` condition only lets in replies to connections opened by the VMs. These rules are lost at reboot: put them in a systemd unit or your firewall configuration to keep them.
+
+```bash
+sudo iptables -I DOCKER-USER -i virbr+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o virbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+sudo iptables -I DOCKER-USER -i vbr+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o vbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
 ```bash
 # Arch Linux (reboot first if the kernel was just updated)
 sudo pacman -S qemu-base libvirt dnsmasq cloud-image-utils openssh socat virtiofsd bubblewrap
