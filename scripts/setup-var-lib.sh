@@ -35,5 +35,17 @@ if [[ -x "$SCRIPT_DIR/setup-apparmor-virtiofs.sh" ]]; then
   "$SCRIPT_DIR/setup-apparmor-virtiofs.sh"
 fi
 
+# Archive ou sources : garde une copie des scripts que Virtum peut conseiller plus tard, pour
+# afficher une commande à copier telle quelle. Le paquet .deb les installe lui-même.
+SHARE="/usr/local/share/virtum"
+if [[ "$SCRIPT_DIR" != /usr/share/virtum && "$SCRIPT_DIR" != "$SHARE" ]]; then
+  install -d -m 755 "$SHARE"
+  for script in setup-var-lib.sh setup-apparmor-virtiofs.sh setup-docker-libvirt.sh; do
+    if [[ -f "$SCRIPT_DIR/$script" ]]; then
+      install -m 755 "$SCRIPT_DIR/$script" "$SHARE/$script"
+    fi
+  done
+fi
+
 echo "OK — Virtum utilisera $ROOT (préféré à ~/.virtum)."
 echo "Relancez : virtum doctor && virtum run --os debian-13"

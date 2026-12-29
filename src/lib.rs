@@ -27,6 +27,7 @@ pub mod lab_diff;
 pub mod lab_network;
 pub mod metadata;
 pub mod mounts;
+pub mod outbound;
 pub mod output;
 pub mod parallel;
 pub mod plan;
