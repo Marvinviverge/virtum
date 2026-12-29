@@ -35,6 +35,7 @@ virtum up                              # the lab described in ./Virtumfile
 
 | Version | What it brings |
 | :--- | :--- |
+| [**1.5.4**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.4) · 2026-12-29 | **Fix**: on Fedora and Arch, Docker could cut VMs off from the Internet. Virtum detects it and gives the command that restores access, to run once per machine. |
 | [**1.5.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.3) · 2026-12-24 | **Security**: a VM can no longer plant a setuid program in an `rw` share, nor block `virtum up`, `start` or `stop` with a hostile guest agent. Upgrading is recommended; stop and start running VMs afterwards. |
 | [**1.5.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.2) · 2026-12-24 | **Fixes**: Virtum works on hosts set to a language other than English and on Fedora with `setfacl`; snapshots of running VMs work again on Debian, Fedora and Arch (broken by 1.5.1). |
 | [**1.5.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.1) · 2026-12-24 | **Security**: fifteen fixes from a new audit (Ansible sources, shares, VM files, SSH sessions, Ansible output, ports). Upgrading is recommended. |
