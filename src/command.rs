@@ -72,19 +72,41 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Chemin à donner à l'utilisateur pour un script de préparation de l'hôte
-/// (`setup-var-lib.sh`, `setup-apparmor-virtiofs.sh`) : celui du paquet `.deb` s'il est
-/// installé, sinon le dossier `scripts/` de l'archive ou des sources.
+/// Dossiers des scripts de préparation de l'hôte : paquet `.deb`, puis copie faite par
+/// `setup-var-lib.sh` lors d'une installation par l'archive ou les sources.
+const HOST_SCRIPT_DIRS: [&str; 2] = ["/usr/share/virtum", "/usr/local/share/virtum"];
+
+/// Suite de `sudo ` à donner à l'utilisateur pour un script de préparation de l'hôte
+/// (`setup-var-lib.sh`, `setup-docker-libvirt.sh`…), en fin de ligne et à copier telle
+/// quelle : son chemin s'il est installé ou à côté du binaire (archive extraite, sources),
+/// sinon le chemin relatif au dossier de l'archive, dit en commentaire.
 pub fn host_script_hint(name: &str) -> String {
-    let installed = Path::new("/usr/share/virtum").join(name);
-    if installed.is_file() {
-        installed.display().to_string()
-    } else {
+    let exe = std::env::current_exe().ok();
+    let beside_exe = exe
+        .iter()
+        // `virtum` dans l'archive, `target/release/virtum` dans les sources.
+        .flat_map(|exe| [exe.parent(), exe.ancestors().nth(3)])
+        .flatten()
+        .map(|dir| dir.join("scripts"));
+    let dirs = HOST_SCRIPT_DIRS.iter().map(PathBuf::from).chain(beside_exe);
+    host_script_in(dirs, name).unwrap_or_else(|| {
         tr!(
-            fr: "<dossier de l'archive ou des sources>/scripts/{name}",
-            en: "<archive or source folder>/scripts/{name}"
+            fr: "./scripts/{name}   # depuis le dossier de l'archive ou des sources",
+            en: "./scripts/{name}   # from the archive or source folder"
         )
-    }
+    })
+}
+
+/// Premier dossier qui contient le script ; entre apostrophes si le chemin en a besoin.
+fn host_script_in(dirs: impl Iterator<Item = PathBuf>, name: &str) -> Option<String> {
+    let path = dirs.map(|dir| dir.join(name)).find(|p| p.is_file())?;
+    let path = path.to_str()?;
+    let plain = |c: char| c.is_alphanumeric() || "/._-+".contains(c);
+    Some(if path.chars().all(plain) {
+        path.to_string()
+    } else {
+        crate::ssh::quote_argv(&[path])
+    })
 }
 
 #[cfg(test)]
@@ -124,5 +146,27 @@ mod tests {
     fn command_exists_finds_sh() {
         assert!(command_exists("sh"));
         assert!(!command_exists("binaire-virtum-inexistant"));
+    }
+
+    #[test]
+    fn host_script_is_the_first_one_found() {
+        let dir = crate::test_env::private_temp_dir("scripts");
+        let (first, second) = (dir.join("a"), dir.join("avec espace"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let dirs = || [first.clone(), second.clone()].into_iter();
+        assert_eq!(host_script_in(dirs(), "s.sh"), None);
+        // À copier tel quel dans un terminal, même avec une espace dans le chemin.
+        std::fs::write(second.join("s.sh"), "").unwrap();
+        assert_eq!(
+            host_script_in(dirs(), "s.sh"),
+            Some(format!("'{}'", second.join("s.sh").display()))
+        );
+        std::fs::write(first.join("s.sh"), "").unwrap();
+        assert_eq!(
+            host_script_in(dirs(), "s.sh"),
+            Some(first.join("s.sh").display().to_string())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

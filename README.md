@@ -131,22 +131,14 @@ sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
 
 On Fedora, the `default` network starts on its own and picks a free subnet. With SELinux in enforcing mode (the default), shared folders (`mounts:`) are not available: Virtum refuses them with a clear message. Everything else works.
 
-**VMs without Internet access, with Docker installed** (seen on Fedora 45): a VM starts, gets an address and reaches the host (`ping 192.168.122.1`), but not the Internet (`ping 1.1.1.1` gets no answer). When Docker manages iptables, it can set the policy of the `FORWARD` chain to `DROP`. With libvirt's iptables firewall, this does no harm: libvirt's rules are in the same chain and accept the VMs' traffic first. With libvirt's nftables firewall (the default on Fedora 41 and newer), libvirt's rules are in their own table, and Docker's `DROP` still drops the traffic: in nftables, an `accept` in one table does not stop a `drop` in another. To check whether you are affected:
+**VMs without Internet access, with Docker installed** (seen on Fedora 45 and Arch Linux; Debian and Ubuntu are not affected): a VM starts, gets an address and reaches the host, but not the Internet. Virtum detects it when the VM starts and says so. To fix it, once per machine (`/usr/share/virtum/` with the `.deb` package, `scripts/` in the archive):
 
 ```bash
-sudo iptables -S FORWARD | head -1            # "-P FORWARD DROP": Docker's policy is in place
-sudo iptables -S FORWARD | grep -c LIBVIRT    # "0": libvirt's rules are not in this chain
-sudo nft list tables | grep libvirt           # "table ip libvirt_network": libvirt uses nftables
+sudo ./scripts/setup-docker-libvirt.sh            # changes nothing if libvirt already uses iptables
+sudo ./scripts/setup-docker-libvirt.sh --remove   # removes the setting
 ```
 
-You are affected only if all three match and your VMs have no Internet access. The fix allows only the VM bridges in the `DOCKER-USER` chain, which Docker keeps for your own rules (`virbr…` for the `default` network used by `virtum run`, `vbr…` for labs). The `conntrack` condition only lets in replies to connections opened by the VMs. These rules are lost at reboot: put them in a systemd unit or your firewall configuration to keep them.
-
-```bash
-sudo iptables -I DOCKER-USER -i virbr+ -j ACCEPT
-sudo iptables -I DOCKER-USER -o virbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-sudo iptables -I DOCKER-USER -i vbr+ -j ACCEPT
-sudo iptables -I DOCKER-USER -o vbr+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-```
+The cause: Docker can set the policy of the iptables `FORWARD` chain to `DROP`. With its nftables firewall (the default on Fedora 41 and newer, and on Arch), libvirt puts its rules in its own table, and in nftables an `accept` in one table does not stop a `drop` in another. The failure can come and go: Docker only blocks if it starts before libvirt. The script adds `firewall_backend = "iptables"` to `/etc/libvirt/network.conf`, the [solution documented by Fedora](https://fedoraproject.org/wiki/Changes/LibvirtVirtualNetworkNFTables): libvirt's rules go back to the same chain as Docker's and accept the VMs' traffic. The setting applies to every libvirt network on the machine; running VMs are not stopped.
 
 ```bash
 # Arch Linux (reboot first if the kernel was just updated)

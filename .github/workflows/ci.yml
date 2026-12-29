@@ -130,12 +130,14 @@ jobs:
           v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           tar tzf "dist/virtum-$v-x86_64-linux.tar.gz" | sed 's|^[^/]*/||' | sort > tar.txt
           for f in virtum LICENSE README.md README.fr.md SECURITY.md CHANGELOG.md CONTRIBUTING.md \
-                   scripts/setup-host.sh scripts/setup-var-lib.sh scripts/setup-apparmor-virtiofs.sh; do
+                   scripts/setup-host.sh scripts/setup-var-lib.sh scripts/setup-apparmor-virtiofs.sh \
+                   scripts/setup-docker-libvirt.sh; do
             grep -qx "$f" tar.txt || { echo "::error::archive : $f manquant"; exit 1; }
           done
           dpkg-deb -c "dist/virtum_${v}_amd64.deb" | awk '{print $6}' > deb.txt
           for f in ./usr/bin/virtum ./usr/share/virtum/setup-var-lib.sh \
-                   ./usr/share/virtum/setup-apparmor-virtiofs.sh ./usr/share/doc/virtum/README.md; do
+                   ./usr/share/virtum/setup-apparmor-virtiofs.sh \
+                   ./usr/share/virtum/setup-docker-libvirt.sh ./usr/share/doc/virtum/README.md; do
             grep -qx "$f" deb.txt || { echo "::error::.deb : $f manquant"; exit 1; }
           done
           dpkg-deb -I "dist/virtum_${v}_amd64.deb" | grep -E '^ (Version|Depends|Recommends):'

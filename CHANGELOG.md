@@ -4,9 +4,10 @@ Les versions suivent le [versionnage sémantique](https://semver.org/lang/fr/).
 
 ## [Non publié]
 
-### Documentation
+### Corrigé
 
-- **VM sans accès à Internet avec Docker** (README, section Fedora) : quand Docker passe la politique de la chaîne iptables `FORWARD` à `DROP` et que libvirt utilise son pare-feu nftables (par défaut sur Fedora 41 et plus récent), les VM joignent l'hôte mais pas Internet. Le README donne les commandes pour savoir si l'on est concerné et un correctif ciblé : des règles dans la chaîne `DOCKER-USER`, qui n'autorisent que les ponts des VM.
+- **VM sans accès à Internet avec Docker** (signalé et analysé par Téo Franoux, #65) : quand Docker passe la politique de la chaîne iptables `FORWARD` à `DROP` et que libvirt utilise son pare-feu nftables (par défaut sur Fedora 41 et plus récent, et sur Arch), les VM joignent l'hôte mais pas Internet. `virtum run`, `up` et `start` le détectent depuis la VM, avant la provision, et donnent la commande à lancer. Le nouveau script `setup-docker-libvirt.sh` règle libvirt sur iptables (`/etc/libvirt/network.conf`), la solution documentée par Fedora ; `--remove` retire le réglage.
+- **Commandes conseillées à copier telles quelles** : après une installation par l'archive ou les sources, Virtum affichait `<dossier de l'archive ou des sources>/scripts/…`. `setup-var-lib.sh` garde maintenant une copie des scripts dans `/usr/local/share/virtum`, et Virtum donne leur vrai chemin.
 
 ## [1.5.3] - 2026-12-24
 
