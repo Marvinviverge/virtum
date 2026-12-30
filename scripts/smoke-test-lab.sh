@@ -25,8 +25,8 @@ echo "== virtum ps =="
 "$VIRTUM" ps
 
 echo "== ping inter-VM (même lab, réseau virtum-lab-*) =="
-WEB_IP="$("$VIRTUM" ps | awk '$1 == "web" { print $7; exit }')"
-DB_IP="$("$VIRTUM" ps | awk '$1 == "db" { print $7; exit }')"
+WEB_IP="$("$VIRTUM" ps | awk '$1 == "web" && !seen++ { print $7 }')"
+DB_IP="$("$VIRTUM" ps | awk '$1 == "db" && !seen++ { print $7 }')"
 if [[ -z "$WEB_IP" || -z "$DB_IP" || "$WEB_IP" == "-" ]]; then
   echo "IPs lab introuvables dans virtum ps" >&2
   exit 1
@@ -40,8 +40,8 @@ ssh "${SSH_BASE[@]}" "virtum@${DB_IP}" ping -c1 -W2 "$WEB_IP"
 
 HTTP_PORT="${LAB_HTTP_PORT:-18098}"
 echo "== HTTP port forward (127.0.0.1:${HTTP_PORT}) =="
-curl -sf --max-time 5 "http://127.0.0.1:${HTTP_PORT}/" | head -c 200
-echo
+page="$(curl -sf --max-time 5 "http://127.0.0.1:${HTTP_PORT}/")"
+echo "${page:0:200}"
 
 echo "== virtum down -f $VIRTUMFILE =="
 "$VIRTUM" down -f "$VIRTUMFILE"

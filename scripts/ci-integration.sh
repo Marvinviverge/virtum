@@ -25,7 +25,16 @@ end() { echo "::endgroup::"; }
 fail() { echo "::error::$*" >&2; exit 1; }
 
 # Colonnes de « virtum ps » pour une VM en marche : NAME LAB ID OS STATUS DISK IP…
-vm_field() { "$VIRTUM" ps | awk -v n="$1" -v f="$2" '$1 == n { print $f; exit }'; }
+# Pas de « exit » dans awk ni de « commande | grep -q » dans ce script : la lecture s'arrête avant
+# la fin, la commande peut recevoir SIGPIPE, et pipefail fait échouer le tout (code 141).
+vm_field() { "$VIRTUM" ps | awk -v n="$1" -v f="$2" '$1 == n && !seen++ { print $f }'; }
+
+# out_has <motif> <commande…> : la commande réussit et sa sortie contient le motif.
+out_has() {
+  local pattern="$1" out; shift
+  out="$("$@")" || return
+  grep -q "$pattern" <<< "$out"
+}
 
 # SSH avec la clé d'hôte épinglée par Virtum (garantie G2 de SECURITY.md).
 vm_ssh() {
@@ -61,7 +70,7 @@ id="$(vm_field ci-vm 3)"; ip="$(vm_field ci-vm 7)"
 machine="$(virsh -c qemu:///system dumpxml "$id" | grep -o "machine='[^']*'")"
 echo "type de machine : $machine"
 "$VIRTUM" stop ci-vm
-"$VIRTUM" ps -a | grep -q "^ci-vm .*shut off" || fail "ci-vm n'est pas arrêtée"
+out_has "^ci-vm .*shut off" "$VIRTUM" ps -a || fail "ci-vm n'est pas arrêtée"
 "$VIRTUM" start ci-vm
 ip="$(vm_field ci-vm 7)"
 [[ "$(vm_ssh "$id" "$ip" hostname)" == ci-vm ]] || fail "SSH impossible après start"
@@ -183,7 +192,7 @@ EOF
 "$VIRTUM" up -f "$lab/Virtumfile"
 ca_id="$(vm_field ca 3)"; ca_ip="$(vm_field ca 7)"; cb_id="$(vm_field cb 3)"; cb_ip="$(vm_field cb 7)"
 rtt_ms() { vm_ssh "$ca_id" "$ca_ip" "ping -c 3 -q $cb_ip" | awk -F/ '/^rtt/ { print int($5) }'; }
-no_fault() { "$VIRTUM" chaos status -f "$lab/Virtumfile" | grep -q "^No active fault" || fail "$1"; }
+no_fault() { out_has "^No active fault" "$VIRTUM" chaos status -f "$lab/Virtumfile" || fail "$1"; }
 echo "rtt ca → cb avant : $(rtt_ms) ms"
 
 "$VIRTUM" chaos latency ca --delay 200ms --to cb
@@ -203,17 +212,17 @@ PY
 if vm_ssh "$ca_id" "$ca_ip" "ping -c 2 -W 1 -q $cb_ip" > /dev/null; then fail "partition sans effet"; fi
 
 "$VIRTUM" chaos freeze cb
-virsh -c qemu:///system domstate "$cb_id" | grep -q paused || fail "cb n'est pas gelée"
+out_has paused virsh -c qemu:///system domstate "$cb_id" || fail "cb n'est pas gelée"
 # Débit de ca : libvirt pose un filtre de sortie (qdisc ingress) sur son vnet.
-ca_vnet="$(virsh -c qemu:///system domiflist "$ca_id" | awk '$1 ~ /^vnet/ { print $1; exit }')"
+ca_vnet="$(virsh -c qemu:///system domiflist "$ca_id" | awk '$1 ~ /^vnet/ && !seen++ { print $1 }')"
 "$VIRTUM" chaos bandwidth ca --rate 2mbit
-/usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress || fail "bandwidth : pas de filtre de sortie sur $ca_vnet"
+out_has ingress /usr/sbin/tc qdisc show dev "$ca_vnet" || fail "bandwidth : pas de filtre de sortie sur $ca_vnet"
 "$VIRTUM" chaos status -f "$lab/Virtumfile"
 
 "$VIRTUM" chaos heal -f "$lab/Virtumfile"
 no_fault "pannes encore actives après heal"
-virsh -c qemu:///system domstate "$cb_id" | grep -q running || fail "cb toujours gelée après heal"
-if /usr/sbin/tc qdisc show dev "$ca_vnet" | grep -q ingress; then
+out_has running virsh -c qemu:///system domstate "$cb_id" || fail "cb toujours gelée après heal"
+if out_has ingress /usr/sbin/tc qdisc show dev "$ca_vnet"; then
   /usr/sbin/tc filter show dev "$ca_vnet" parent ffff:
   fail "filtre de sortie resté sur $ca_vnet après heal : ca encore bridée en émission"
 fi
@@ -238,7 +247,7 @@ EOF
 cat "$WORK/run.log"
 grep -q "chaos.yml:3 .*4" "$WORK/run.log" || fail "report du gel non annoncé"
 no_fault "scénario non levé"
-virsh -c qemu:///system domstate "$ca_id" | grep -q running || fail "ca toujours gelée après le scénario"
+out_has running virsh -c qemu:///system domstate "$ca_id" || fail "ca toujours gelée après le scénario"
 printf 'faults:\n  - freeze: { machine: cc }\n' > "$lab/bad.yml"
 if "$VIRTUM" chaos run "$lab/bad.yml" -f "$lab/Virtumfile" 2> "$WORK/bad.log"; then fail "scénario invalide accepté"; fi
 grep -q "bad.yml:2" "$WORK/bad.log" || { cat "$WORK/bad.log"; fail "erreur de scénario sans numéro de ligne"; }
