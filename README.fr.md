@@ -35,6 +35,7 @@ virtum up                              # le lab décrit dans ./Virtumfile
 
 | Version | Ce qu'elle apporte |
 | :--- | :--- |
+| [**1.5.4**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.4) · 29/12/2026 | **Correction** : sur Fedora et Arch, Docker pouvait couper l'accès à Internet des VM. Virtum le détecte et donne la commande qui le rétablit, à lancer une fois par machine. |
 | [**1.5.3**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.3) · 24/12/2026 | **Sécurité** : une VM ne peut plus poser de programme setuid dans un partage `rw`, ni bloquer `virtum up`, `start` ou `stop` avec un agent invité hostile. Mise à jour conseillée ; arrêtez puis relancez ensuite les VM en marche. |
 | [**1.5.2**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.2) · 24/12/2026 | **Corrections** : Virtum fonctionne sur un poste en français (ou toute autre langue) et sur Fedora avec `setfacl` ; instantanés d'une VM en marche réparés sur Debian, Fedora et Arch, cassés par la 1.5.1. |
 | [**1.5.1**](https://github.com/Marvinviverge/virtum/releases/tag/v1.5.1) · 24/12/2026 | **Sécurité** : quinze correctifs issus d'un nouvel audit (sources Ansible, partages, fichiers des VM, sessions SSH, sortie d'Ansible, ports). Mise à jour conseillée. |
@@ -130,6 +131,15 @@ sudo systemctl start virtqemud.socket virtnetworkd.socket virtstoraged.socket \
 ```
 
 Sur Fedora, le réseau `default` démarre seul et choisit un sous-réseau libre. Avec SELinux en mode enforcing (le réglage par défaut), les dossiers partagés (`mounts:`) ne sont pas disponibles : Virtum les refuse avec un message clair. Tout le reste fonctionne.
+
+**VM sans accès à Internet, avec Docker installé** (constaté sur Fedora 45 et Arch Linux ; Debian et Ubuntu ne sont pas concernées) : une VM démarre, obtient une adresse et joint l'hôte, mais pas Internet. Virtum le détecte au démarrage de la VM et l'indique. Pour le corriger, une fois par machine (`/usr/share/virtum/` avec le paquet `.deb`, `scripts/` dans l'archive) :
+
+```bash
+sudo ./scripts/setup-docker-libvirt.sh            # ne change rien si libvirt utilise déjà iptables
+sudo ./scripts/setup-docker-libvirt.sh --remove   # retire le réglage
+```
+
+La cause : Docker peut passer la politique de la chaîne iptables `FORWARD` à `DROP`. Avec son pare-feu nftables (par défaut sur Fedora 41 et plus récent, et sur Arch), libvirt pose ses règles dans sa propre table, et dans nftables un `accept` dans une table n'empêche pas un `drop` dans une autre. La panne peut aller et venir : Docker ne bloque que s'il démarre avant libvirt. Le script ajoute `firewall_backend = "iptables"` à `/etc/libvirt/network.conf`, la [solution documentée par Fedora](https://fedoraproject.org/wiki/Changes/LibvirtVirtualNetworkNFTables) : les règles de libvirt reviennent dans la même chaîne que celles de Docker et acceptent le trafic des VM. Le réglage vaut pour tous les réseaux libvirt de la machine ; les VM allumées ne sont pas arrêtées.
 
 ```bash
 # Arch Linux (redémarrez d'abord si le noyau vient d'être mis à jour)

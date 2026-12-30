@@ -469,6 +469,11 @@ pub async fn launch_vm_inner(
     })?;
     *retain_vm_on_error = true;
 
+    // Avant la provision : sans accès à Internet, ses `apt-get` échoueraient sans dire pourquoi.
+    if network_attach.libvirt_network_name().is_some() {
+        crate::outbound::warn_if_blocked(&keys.private_key, &config.user, &ip, ssh_port, &ssh_opts);
+    }
+
     if !config.provision.is_empty() {
         let mut post_boot: Vec<String> = Vec::new();
         if grow_root && install_agent {
@@ -1332,7 +1337,7 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
         format_ssh_ports(&ssh_ports),
         SSH_TIMEOUT.as_secs()
     );
-    wait_for_ssh_login(
+    let ssh_port = wait_for_ssh_login(
         &keys.private_key,
         &instance.user,
         &ip,
@@ -1341,6 +1346,15 @@ pub async fn start_vm_async(reference: &str) -> Result<()> {
         &ssh_opts,
     )
     .await?;
+    if network_attach.libvirt_network_name().is_some() {
+        crate::outbound::warn_if_blocked(
+            &keys.private_key,
+            &instance.user,
+            &ip,
+            ssh_port,
+            &ssh_opts,
+        );
+    }
 
     let lan_ip = network_attach
         .lan_interface_after_ssh()
