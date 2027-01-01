@@ -245,6 +245,8 @@ mod tests {
 
     #[test]
     fn metadata_block_round_trips() {
+        // Le marqueur contient la racine d'état, que d'autres tests changent en parallèle.
+        let _state = crate::test_env::isolated_virtum_state();
         let xml = metadata_xml("  ");
         assert!(xml.contains(OWNER_NS));
         assert_eq!(parse_owner_id(&xml), Some(owner_tag()));

@@ -41,9 +41,9 @@ echo "== virtum ps =="
 "$VIRTUM" ps
 
 # Colonnes : NAME LAB VM_ID OS STATUS DISK IP LAN FORWARD
-WEB_IP="$("$VIRTUM" ps | awk '$1 == "web" { print $7; exit }')"
-DB_IP="$("$VIRTUM" ps | awk '$1 == "db" { print $7; exit }')"
-WEB_LAN="$("$VIRTUM" ps | awk '$1 == "web" { print $8; exit }')"
+WEB_IP="$("$VIRTUM" ps | awk '$1 == "web" && !seen++ { print $7 }')"
+DB_IP="$("$VIRTUM" ps | awk '$1 == "db" && !seen++ { print $7 }')"
+WEB_LAN="$("$VIRTUM" ps | awk '$1 == "web" && !seen++ { print $8 }')"
 
 if [[ -z "$WEB_IP" || -z "$DB_IP" || "$WEB_IP" == "-" ]]; then
   echo "IP lab introuvable pour web/db (SSH / ping inter-VM)." >&2

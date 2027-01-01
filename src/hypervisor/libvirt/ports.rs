@@ -310,14 +310,23 @@ mod tests {
         if !socat_installed() {
             return;
         }
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let pf = PortForward {
-            host_port: port,
+        let forward = |host_port| PortForward {
+            host_port,
             guest_port: 9,
         };
-        let pid = spawn_socat_forward("127.0.0.1", pf, PortBind::Local).unwrap();
+        // Un port libre peut être repris avant socat : par un autre test, ou par un processus
+        // qu'il lance et qui hérite un instant du socket. On en essaie alors un autre.
+        let mut attempts = 0;
+        let (port, pid) = loop {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            match spawn_socat_forward("127.0.0.1", forward(port), PortBind::Local) {
+                Ok(pid) => break (port, pid),
+                Err(e) if attempts == 10 => panic!("socat ne démarre sur aucun port : {e:#}"),
+                Err(_) => attempts += 1,
+            }
+        };
         // Le port est tenu par socat : un autre bind échoue.
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
         assert!(crate::procs::process_matches(pid, "socat", ":9"));
@@ -329,8 +338,9 @@ mod tests {
         ));
         wait_for_exit(pid);
 
-        let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        assert!(spawn_socat_forward("127.0.0.1", pf, PortBind::Local).is_err());
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = squatter.local_addr().unwrap().port();
+        assert!(spawn_socat_forward("127.0.0.1", forward(taken), PortBind::Local).is_err());
         drop(squatter);
     }
 
